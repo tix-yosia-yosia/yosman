@@ -36,6 +36,7 @@
           <span>Env</span>
           <select id="env-select"></select>
         </label>
+        <button type="button" class="btn ghost" id="btn-variables">Variables</button>
         <button type="button" class="btn ghost" id="btn-history">History</button>
       </div>
     </header>
@@ -311,6 +312,28 @@
       <button type="button" class="icon-btn" id="btn-close-history">×</button>
     </div>
     <div id="history-list" class="history-list"></div>
+  </div>
+  <div id="variables-drawer" class="drawer hidden">
+    <div class="drawer-head">
+      <h3>Variables</h3>
+      <button type="button" class="icon-btn" id="btn-close-variables">×</button>
+    </div>
+    <div class="var-section">
+      <h4 id="var-env-title">Environment</h4>
+      <table class="kv-table">
+        <thead><tr><th></th><th>Key</th><th>Value</th><th></th></tr></thead>
+        <tbody id="var-env-body"></tbody>
+      </table>
+    </div>
+    <div class="var-section">
+      <h4 id="var-col-title">Collection</h4>
+      <table class="kv-table">
+        <thead><tr><th></th><th>Key</th><th>Value</th><th></th></tr></thead>
+        <tbody id="var-col-body"></tbody>
+      </table>
+      <p class="hint" id="var-col-hint">Open a request to see its collection's variables.</p>
+    </div>
+    <p class="hint pad">Values set by <code>pm.environment.set(...)</code> and <code>pm.collectionVariables.set(...)</code> during a request's scripts show up here right after it runs.</p>
   </div>
   <div id="drawer-backdrop" class="backdrop hidden"></div>
   <div id="toast" class="toast hidden"></div>

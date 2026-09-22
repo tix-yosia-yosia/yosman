@@ -479,6 +479,7 @@ function openRequest(id) {
   renderTabs();
   loadEditor();
   renderResponse();
+  refreshVariablesDrawerIfOpen();
 }
 
 function closeTab(id) {
@@ -487,6 +488,7 @@ function closeTab(id) {
   renderTabs();
   loadEditor();
   renderResponse();
+  refreshVariablesDrawerIfOpen();
 }
 
 function renderKv(tbodyId, rows, kind) {
@@ -819,6 +821,7 @@ async function sendActive() {
   } finally {
     state.sending = false;
     btn.textContent = "Send";
+    refreshVariablesDrawerIfOpen();
   }
 }
 
@@ -935,6 +938,7 @@ async function runSelectedCollection() {
 
   runBtn.disabled = false;
   stopBtn.classList.add("hidden");
+  refreshVariablesDrawerIfOpen();
   const total = passed + failed;
   const shownNote = total > cards.length ? ` (showing latest ${cards.length})` : "";
   progress.textContent = `${stopped ? "Stopped" : "Finished"} — ${passed} passed, ${failed} failed${shownNote}`;
@@ -1680,13 +1684,65 @@ function bind() {
     document.getElementById("drawer-backdrop").classList.remove("hidden");
   });
   document.getElementById("btn-close-history").addEventListener("click", closeHistory);
-  document.getElementById("drawer-backdrop").addEventListener("click", closeHistory);
+  document.getElementById("drawer-backdrop").addEventListener("click", () => {
+    closeHistory();
+    closeVariablesDrawer();
+  });
   document.getElementById("history-list").addEventListener("click", (e) => {
     const item = e.target.closest("[data-hist]");
     if (!item) return;
     closeHistory();
     setView("builder");
     openRequest(item.dataset.hist);
+  });
+
+  document.getElementById("btn-variables").addEventListener("click", () => {
+    renderVariablesDrawer();
+    document.getElementById("variables-drawer").classList.remove("hidden");
+    document.getElementById("drawer-backdrop").classList.remove("hidden");
+  });
+  document.getElementById("btn-close-variables").addEventListener("click", closeVariablesDrawer);
+  document.getElementById("var-env-body").addEventListener("input", (e) => {
+    if (!e.target.dataset.kv) return;
+    const env = activeEnv();
+    if (!env) return;
+    const row = env.variables[Number(e.target.dataset.i)];
+    const key = e.target.dataset.f;
+    row[key] = key === "enabled" ? e.target.checked : e.target.value;
+    const grew = ensureKvTail(env.variables);
+    persist();
+    if (grew) renderKv("var-env-body", env.variables, "varenv");
+  });
+  document.getElementById("var-env-body").addEventListener("click", (e) => {
+    const del = e.target.closest("[data-del-kv='varenv']");
+    if (!del) return;
+    const env = activeEnv();
+    if (!env) return;
+    env.variables.splice(Number(del.dataset.i), 1);
+    persist();
+    renderKv("var-env-body", env.variables, "varenv");
+  });
+  document.getElementById("var-col-body").addEventListener("input", (e) => {
+    if (!e.target.dataset.kv) return;
+    const req = currentRequest();
+    const collection = req ? collectionOf(req.id) : null;
+    if (!collection) return;
+    const row = collection.variables[Number(e.target.dataset.i)];
+    const key = e.target.dataset.f;
+    row[key] = key === "enabled" ? e.target.checked : e.target.value;
+    const grew = ensureKvTail(collection.variables);
+    persist();
+    if (grew) renderKv("var-col-body", collection.variables, "varcol");
+  });
+  document.getElementById("var-col-body").addEventListener("click", (e) => {
+    const del = e.target.closest("[data-del-kv='varcol']");
+    if (!del) return;
+    const req = currentRequest();
+    const collection = req ? collectionOf(req.id) : null;
+    if (!collection) return;
+    collection.variables.splice(Number(del.dataset.i), 1);
+    persist();
+    renderKv("var-col-body", collection.variables, "varcol");
   });
 
   document.getElementById("ctx-menu").addEventListener("click", (e) => {
@@ -1736,6 +1792,42 @@ function bind() {
 
 function closeHistory() {
   document.getElementById("history-drawer").classList.add("hidden");
+  document.getElementById("drawer-backdrop").classList.add("hidden");
+}
+
+function renderVariablesDrawer() {
+  const env = activeEnv();
+  document.getElementById("var-env-title").textContent = env ? `Environment — ${env.name}` : "Environment";
+  if (env) {
+    env.variables = env.variables || [];
+    ensureKvTail(env.variables);
+  }
+  renderKv("var-env-body", env ? env.variables : [], "varenv");
+
+  const req = currentRequest();
+  const collection = req ? collectionOf(req.id) : null;
+  const colHint = document.getElementById("var-col-hint");
+  if (collection) {
+    document.getElementById("var-col-title").textContent = `Collection — ${collection.name}`;
+    collection.variables = collection.variables || [];
+    ensureKvTail(collection.variables);
+    renderKv("var-col-body", collection.variables, "varcol");
+    colHint.classList.add("hidden");
+  } else {
+    document.getElementById("var-col-title").textContent = "Collection";
+    renderKv("var-col-body", [], "varcol");
+    colHint.classList.remove("hidden");
+  }
+}
+
+function refreshVariablesDrawerIfOpen() {
+  if (!document.getElementById("variables-drawer").classList.contains("hidden")) {
+    renderVariablesDrawer();
+  }
+}
+
+function closeVariablesDrawer() {
+  document.getElementById("variables-drawer").classList.add("hidden");
   document.getElementById("drawer-backdrop").classList.add("hidden");
 }
 
