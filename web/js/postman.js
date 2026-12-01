@@ -49,6 +49,14 @@ function postmanUrl(url) {
     const protocol = url.protocol ? `${url.protocol.replace(/:$/, "")}://` : "";
     pathUrl = host ? `${protocol}${host}${path ? `/${path}` : ""}` : `/${path}`;
   }
+  // Postman path variables (/users/:id with url.variable = [{key: "id", value: "7"}]).
+  // Yosman has no separate path-variable table, so substitute the saved value.
+  for (const variable of url.variable || []) {
+    if (!variable || !variable.key) continue;
+    const value = variable.value == null ? "" : String(variable.value);
+    if (!value) continue;
+    pathUrl = pathUrl.replace(new RegExp(`/:${variable.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=/|$)`, "g"), `/${value}`);
+  }
   return { url: pathUrl, params };
 }
 
@@ -61,8 +69,13 @@ function postmanHeaders(headers) {
 function postmanAuth(auth) {
   const result = { auth_type: "none", auth: emptyAuth() };
   if (!auth || auth.type === "noauth") return result;
-  const list = (key) => (Array.isArray(auth[key]) ? auth[key] : []);
-  const pick = (key, name) => list(key).find((row) => row.key === name)?.value || "";
+  // v2.1 stores auth params as [{key, value}] lists; v2.0 as plain objects.
+  const pick = (key, name) => {
+    const params = auth[key];
+    if (Array.isArray(params)) return String(params.find((row) => row.key === name)?.value ?? "");
+    if (params && typeof params === "object") return String(params[name] ?? "");
+    return "";
+  };
   if (auth.type === "bearer") {
     result.auth_type = "bearer";
     result.auth.token = pick("bearer", "token") || (typeof auth.bearer === "string" ? auth.bearer : "");
@@ -75,6 +88,14 @@ function postmanAuth(auth) {
     result.auth.api_key = pick("apikey", "key");
     result.auth.api_value = pick("apikey", "value");
     result.auth.api_in = pick("apikey", "in") === "query" ? "query" : "header";
+  } else if (auth.type === "oauth2") {
+    // Yosman has no OAuth flow; keep the already-issued token as a bearer.
+    const token = pick("oauth2", "accessToken");
+    result.auth_type = "bearer";
+    result.auth.token = token || "{{accessToken}}";
+  } else if (auth.type === "jwt") {
+    result.auth_type = "bearer";
+    result.auth.token = pick("jwt", "token") || "{{jwt}}";
   }
   return result;
 }
@@ -153,8 +174,17 @@ function postmanExample(examples) {
   };
 }
 
+function resolvePostmanAuth(own, inherited) {
+  // Missing auth or {type: "inherit"} means "use the parent's auth".
+  if (!own || own.type === "inherit") return inherited;
+  return own;
+}
+
 function convertPostmanItem(item, inherited) {
-  const auth = item.auth || inherited.auth;
+  const isFolder = Array.isArray(item.item) && !item.request;
+  const auth = isFolder
+    ? resolvePostmanAuth(item.auth, inherited.auth)
+    : resolvePostmanAuth(item.request && typeof item.request === "object" ? item.request.auth : null, inherited.auth);
   const pre = [inherited.pre, postmanScripts(item.event).pre_request_script].filter(Boolean).join("\n\n");
   const test = [inherited.test, postmanScripts(item.event).test_script].filter(Boolean).join("\n\n");
   if (Array.isArray(item.item) && !item.request) {
@@ -217,11 +247,14 @@ function importPostmanCollection(data) {
     children,
   };
   const variables = (source.variable || []).filter((row) => row && row.key);
+  collection.variables = variables.map((row) =>
+    kv(row.key, row.value == null ? "" : String(row.value), row.disabled !== true && row.enabled !== false)
+  );
   const environment = variables.length
     ? {
         id: uid("env"),
         name: `${collection.name} vars`,
-        variables: variables.map((row) => kv(row.key, row.value || "", row.disabled !== true && row.enabled !== false)),
+        variables: variables.map((row) => kv(row.key, row.value == null ? "" : String(row.value), row.disabled !== true && row.enabled !== false)),
       }
     : null;
   let count = 0;
@@ -235,6 +268,8 @@ function importPostmanEnvironment(data) {
   return {
     id: uid("env"),
     name: data.name || "Imported environment",
-    variables: (data.values || []).map((row) => kv(row.key || "", row.value || "", row.enabled !== false)),
+    variables: (data.values || [])
+      .filter((row) => row && row.key)
+      .map((row) => kv(row.key, row.value == null ? "" : String(row.value), row.enabled !== false)),
   };
 }

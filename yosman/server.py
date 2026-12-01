@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import threading
 import time
@@ -14,6 +15,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+import yaml
+from pydantic import BaseModel
+
+from yosman.grpc_client import DescribePayload, InvokePayload
+from yosman.grpc_client import describe as grpc_describe
+from yosman.grpc_client import invoke as grpc_invoke
 from yosman.http_client import SendPayload, send_request
 from yosman.paths import WEB_DIR
 from yosman.store import (
@@ -51,6 +58,38 @@ async def put_workspace(request: Request) -> dict[str, str]:
 async def proxy_send(payload: SendPayload) -> dict[str, Any]:
     result = await send_request(payload)
     return result.model_dump()
+
+
+@app.post("/api/grpc/describe")
+async def grpc_describe_endpoint(payload: DescribePayload) -> dict[str, Any]:
+    result = await grpc_describe(payload)
+    return result.model_dump()
+
+
+@app.post("/api/grpc/invoke")
+async def grpc_invoke_endpoint(payload: InvokePayload) -> dict[str, Any]:
+    result = await grpc_invoke(payload)
+    return result.model_dump()
+
+
+class YamlPayload(BaseModel):
+    text: str = ""
+
+
+@app.post("/api/yaml-to-json")
+async def yaml_to_json(payload: YamlPayload) -> dict[str, Any]:
+    try:
+        data = yaml.safe_load(payload.text)
+    except yaml.YAMLError as exc:
+        return {"ok": False, "data": None, "error": f"Invalid YAML: {exc}"}
+    if not isinstance(data, (dict, list)):
+        return {"ok": False, "data": None, "error": "YAML must contain a mapping or a list"}
+    try:
+        # Round-trip so dates and other YAML-only types become JSON-safe values.
+        data = json.loads(json.dumps(data, default=str))
+    except (TypeError, ValueError) as exc:
+        return {"ok": False, "data": None, "error": f"YAML could not be converted to JSON: {exc}"}
+    return {"ok": True, "data": data, "error": None}
 
 
 @app.api_route("/mock/{collection_id}/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])

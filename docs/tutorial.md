@@ -61,7 +61,7 @@ Right-click a collection for **New folder**, **New request**, rename, or delete.
 
 ## 4. Write automated tests
 
-Open the **Scripts** tab on the request. Example tests:
+Open the **Scripts** tab on the request and pick **Post-response**. Click a snippet on the right to insert it, or write tests yourself:
 
 ```javascript
 pm.test("Status is 201", function () {
@@ -79,25 +79,25 @@ pm.test("Fast enough", function () {
 });
 ```
 
-Pre-request scripts (left panel in Scripts) run **before** the request is sent:
+**Pre-request** scripts run **before** the request is sent:
 
 ```javascript
 pm.environment.set("stamp", Date.now());
 ```
 
-After **Send**, the **Tests** tab in Response shows PASS/FAIL.
+After **Send**, the **Test Results** tab in Response shows PASS/FAIL, and **Console** shows anything you `console.log`. Open **Variables** (top bar) to see values your scripts saved; double-click one to change it.
 
-Supported assertions: `.to.equal`, `.to.eql`, `.to.be.ok()`, `.to.be.true()`, `.to.be.above`, `.to.be.below`, `.to.have.property`, `.to.include`, `.to.be.a("string")`, plus `.not`.
+See the [Guide](guide.md#javascript-scripts) for the full `pm` API and supported assertions.
 
 ---
 
 ## 5. Run an entire collection
 
-1. Open **Runner**.
-2. Select the **JSONPlaceholder** collection.
-3. Click **Run collection**.
+1. Right-click the **JSONPlaceholder** collection → **Run collection** (or open the **Runner** tab and pick it).
+2. Untick or drag requests to change what runs and in which order; set **Iterations**, **Delay**, or a CSV/JSON **Data file**.
+3. Click **Run**.
 
-Yosman executes each request in order: pre-request → send → tests. Result cards show status, timing, and tests per request.
+Yosman executes each request in order: pre-request → send → post-response. The summary and result list update live; click a result to see its request, response, tests and console output.
 
 Use this as a smoke test before switching the environment to production.
 
@@ -105,13 +105,11 @@ Use this as a smoke test before switching the environment to production.
 
 ## 6. Import a Postman collection
 
-1. In the sidebar click **↑**.
-2. Choose a `*.postman_collection.json` file (e.g. a Collection v2.1 export from Postman).
-3. The collection appears in the sidebar. If the file has `variable` entries (e.g. `baseUrl`), Yosman creates a new environment and activates it.
+1. In the sidebar click **Import** (or drop files anywhere on the window).
+2. Drop or choose `*.postman_collection.json` / `*.postman_environment.json` files — several at once, or a whole folder. OpenAPI/Swagger, Insomnia exports and cURL commands work too, from a file, pasted text, or a link.
+3. Check the list of detected items and click **Import**. Collection variables (e.g. `baseUrl`) become the collection's variables, as in Postman.
 
-What gets mapped: nested folders, method, URL, query, headers, auth, JSON/urlencoded/form-data body, test scripts, and saved examples (become mocks).
-
-`*.postman_environment.json` files can be imported from the same button.
+What gets mapped: nested folders, method, URL, path variables, query, headers, auth, JSON/urlencoded/form-data body, pre-request and test scripts, collection variables, and saved examples (become mocks).
 
 ---
 

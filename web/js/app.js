@@ -137,22 +137,43 @@ function currentRequest() {
   return loc && loc.node.type === "request" ? loc.node : null;
 }
 
-function activeEnv() {
-  const id = state.workspace.active_environment_id;
+function envById(id) {
+  if (!id) return null;
   return (state.workspace.environments || []).find((e) => e.id === id) || null;
 }
 
-function envMap() {
+function activeEnv() {
+  return envById(state.workspace.active_environment_id);
+}
+
+function rowsToMap(rows) {
   const map = {};
-  const env = activeEnv();
-  for (const row of env?.variables || []) {
-    if (row.enabled && row.key) map[row.key] = row.value ?? "";
+  for (const row of rows || []) {
+    if (row.enabled !== false && row.key) map[row.key] = row.value ?? "";
   }
   return map;
 }
 
+// envId undefined → the active environment; null → no environment.
+function envMap(envId) {
+  const env = envId === undefined ? activeEnv() : envById(envId);
+  return rowsToMap(env?.variables);
+}
+
+function globalsMap() {
+  return rowsToMap(state.workspace.globals);
+}
+
+// All variables visible to a request, lowest precedence first:
+// globals < collection < environment.
+function resolveVarsFor(req, envId) {
+  const collection = req ? collectionOf(req.id) : null;
+  return { ...globalsMap(), ...collectionVarMap(collection), ...envMap(envId) };
+}
+
 function interpolate(text, vars) {
   if (text == null) return "";
+  if (vars && vars[RAW_VARS]) return String(text);
   const builtins = {
     origin: location.origin,
     $timestamp: String(Date.now()),
@@ -178,42 +199,59 @@ function persist(immediate = false) {
   }
 }
 
-function applyEnvUpdates(updates) {
-  const env = activeEnv();
-  if (!env) return;
-  for (const [key, value] of Object.entries(updates)) {
-    let row = env.variables.find((item) => item.key === key);
-    if (!row) {
-      env.variables.push(kv(key, String(value)));
-    } else {
-      row.value = String(value);
-    }
-  }
-}
-
 function collectionOf(requestId) {
   return locate(requestId)?.collection || null;
 }
 
 function collectionVarMap(collection) {
-  const map = {};
-  for (const row of collection?.variables || []) {
-    if (row.enabled && row.key) map[row.key] = row.value ?? "";
-  }
-  return map;
+  return rowsToMap(collection?.variables);
 }
 
-function applyCollectionVarUpdates(collection, updates) {
-  if (!collection) return;
-  collection.variables = collection.variables || [];
-  for (const [key, value] of Object.entries(updates)) {
-    let row = collection.variables.find((item) => item.key === key);
-    if (!row) {
-      collection.variables.push(kv(key, String(value)));
+function insertVarRow(rows, row) {
+  // Keep the blank "type here" row at the end of the table.
+  const last = rows[rows.length - 1];
+  if (last && !last.key && !last.value) rows.splice(rows.length - 1, 0, row);
+  else rows.push(row);
+}
+
+// Write what a script changed in one variable scope back to its rows:
+// before = the map the script started with, after = the map it ended with.
+function applyScopeChanges(rows, before, after) {
+  let changed = false;
+  for (const [key, value] of Object.entries(after || {})) {
+    if (before[key] === value) continue;
+    const row = rows.find((item) => item.key === key);
+    if (row) {
+      row.value = value;
+      row.enabled = true;
     } else {
-      row.value = String(value);
+      insertVarRow(rows, kv(key, value));
     }
+    changed = true;
   }
+  for (const key of Object.keys(before || {})) {
+    if (after && Object.prototype.hasOwnProperty.call(after, key)) continue;
+    for (let i = rows.length - 1; i >= 0; i -= 1) if (rows[i].key === key) rows.splice(i, 1);
+    changed = true;
+  }
+  return changed;
+}
+
+function setVariable(scope, key, value, req) {
+  let rows;
+  if (scope === "env") rows = activeEnv()?.variables;
+  else if (scope === "col") {
+    const collection = req ? collectionOf(req.id) : null;
+    if (collection) rows = collection.variables = collection.variables || [];
+  } else rows = state.workspace.globals = state.workspace.globals || [];
+  if (!rows) return false;
+  const row = rows.find((item) => item.key === key);
+  if (row) {
+    row.value = value;
+    row.enabled = true;
+  } else insertVarRow(rows, kv(key, value));
+  persist();
+  return true;
 }
 
 function escapeHtml(text) {
@@ -464,12 +502,14 @@ function renderTabs() {
 function renderEnvSelect() {
   const sel = document.getElementById("env-select");
   const current = state.workspace.active_environment_id;
-  sel.innerHTML = (state.workspace.environments || [])
-    .map(
-      (env) =>
-        `<option value="${env.id}" ${env.id === current ? "selected" : ""}>${escapeHtml(env.name)}</option>`
-    )
-    .join("");
+  sel.innerHTML =
+    `<option value="" ${current ? "" : "selected"}>No environment</option>` +
+    (state.workspace.environments || [])
+      .map(
+        (env) =>
+          `<option value="${env.id}" ${env.id === current ? "selected" : ""}>${escapeHtml(env.name)}</option>`
+      )
+      .join("");
 }
 
 function openRequest(id) {
@@ -489,6 +529,18 @@ function closeTab(id) {
   loadEditor();
   renderResponse();
   refreshVariablesDrawerIfOpen();
+}
+
+function kvRows(req, field) {
+  if (field === "env") return currentEnv().variables;
+  if (field === "grpcmeta") return ensureGrpc(req).metadata;
+  return req[field];
+}
+
+function kvTbody(field) {
+  if (field === "env") return "env-vars";
+  if (field === "grpcmeta") return "grpc-meta-body";
+  return `${field}-body`;
 }
 
 function renderKv(tbodyId, rows, kind) {
@@ -531,6 +583,11 @@ function loadEditor() {
   }
   empty.classList.add("hidden");
   body.classList.remove("hidden");
+  const isGrpc = req.protocol === "grpc";
+  body.classList.toggle("proto-grpc", isGrpc);
+  document.getElementById("req-url").placeholder = isGrpc ? "localhost:50051" : "https://api.example.com/{{resource}}";
+  document.getElementById("btn-send").textContent = state.sending ? document.getElementById("btn-send").textContent : isGrpc ? "Invoke" : "Send";
+  ensureVisibleSubtab();
   skipEditorSync = true;
   document.getElementById("req-name").value = req.name || "";
   document.getElementById("req-method").value = req.method || "GET";
@@ -560,7 +617,33 @@ function loadEditor() {
   renderKv("params-body", req.params, "params");
   renderKv("headers-body", req.headers, "headers");
   showAuthBoxes(req.auth_type || "none");
+  if (isGrpc) loadGrpcEditor(req);
+  updateScriptDots(req);
   skipEditorSync = false;
+}
+
+// Switching between an HTTP and a gRPC request hides some sub-tabs; make
+// sure the active one is still visible.
+function ensureVisibleSubtab() {
+  const tabs = [...document.querySelectorAll("#req-subtabs .subtab")];
+  const visible = (tab) => tab.offsetParent !== null || getComputedStyle(tab).display !== "none";
+  const active = tabs.find((t) => t.classList.contains("active"));
+  if (active && visible(active)) return;
+  const first = tabs.find(visible);
+  if (first) selectSubtab(first.dataset.panel);
+}
+
+function selectSubtab(panel) {
+  document.querySelectorAll("#req-subtabs .subtab").forEach((t) => t.classList.toggle("active", t.dataset.panel === panel));
+  document.querySelectorAll(".req-editor .panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${panel}`));
+}
+
+function updateScriptDots(req) {
+  const pre = Boolean((req?.pre_request_script || "").trim());
+  const post = Boolean((req?.test_script || "").trim());
+  document.getElementById("pre-dot").classList.toggle("hidden", !pre);
+  document.getElementById("post-dot").classList.toggle("hidden", !post);
+  document.getElementById("scripts-dot").classList.toggle("hidden", !pre && !post);
 }
 
 function readEditor() {
@@ -570,7 +653,7 @@ function readEditor() {
   const prevName = req.name;
   const prevMethod = req.method;
   req.name = document.getElementById("req-name").value;
-  req.method = document.getElementById("req-method").value;
+  if (req.protocol !== "grpc") req.method = document.getElementById("req-method").value;
   req.url = document.getElementById("req-url").value;
   req.body_type = document.getElementById("body-type").value;
   req.body = document.getElementById("req-body").value;
@@ -588,6 +671,8 @@ function readEditor() {
   req.mock_delay_ms = Number(document.getElementById("mock-delay").value || 0);
   req.mock_body = document.getElementById("mock-body").value;
   req.description = document.getElementById("req-desc").value;
+  if (req.protocol === "grpc") readGrpcEditor(req);
+  updateScriptDots(req);
   persist();
   if (req.name !== prevName || req.method !== prevMethod) {
     renderTabs();
@@ -606,39 +691,73 @@ function renderResponse(requestId = state.activeId) {
   const bodyEl = document.getElementById("resp-body");
   const headersEl = document.getElementById("resp-headers");
   const testsEl = document.getElementById("resp-tests");
+  const consoleEl = document.getElementById("resp-console");
+  const testsCount = document.getElementById("tests-count");
+  const consoleCount = document.getElementById("console-count");
   if (!data) {
     meta.innerHTML = `<span class="muted">Send a request to see the result</span>`;
     bodyEl.innerHTML = `<div class="muted pad">No response yet.</div>`;
     headersEl.innerHTML = "";
     testsEl.innerHTML = "";
+    consoleEl.innerHTML = "";
+    testsCount.textContent = "";
+    consoleCount.textContent = "";
     return;
   }
-  if (data.error && !data.status) {
+  const tests = data.tests || [];
+  testsCount.textContent = tests.length ? `(${tests.filter((t) => t.passed).length}/${tests.length})` : "";
+  testsCount.className = tests.some((t) => !t.passed) ? "count bad" : "count";
+  consoleCount.textContent = (data.logs || []).length ? `(${data.logs.length})` : "";
+  testsEl.innerHTML = renderTests(tests);
+  consoleEl.innerHTML = renderConsole(data.logs);
+  if (data.skipped) {
+    meta.innerHTML = `<span class="badge s-3">SKIPPED</span><span>pm.execution.skipRequest() was called</span>`;
+    bodyEl.innerHTML = `<div class="muted pad">The pre-request script skipped this request.</div>`;
+    headersEl.innerHTML = "";
+    return;
+  }
+  if (data.error && (data.status === null || data.status === undefined)) {
     meta.innerHTML = `<span class="badge s-0">ERR</span><span>${escapeHtml(data.error)}</span><span>${data.time_ms || 0} ms</span>`;
     bodyEl.innerHTML = `<pre>${escapeHtml(data.error)}</pre>`;
     headersEl.innerHTML = "";
-    testsEl.innerHTML = renderTests(data.tests);
     return;
   }
-  const size = data.size >= 1024 ? `${(data.size / 1024).toFixed(1)} KB` : `${data.size} B`;
+  const size = formatSize(data.size || 0);
+  const hdrRows = (rows) =>
+    (rows || []).map(([k, v]) => `<div class="hdr-row"><span>${escapeHtml(k)}</span><span>${escapeHtml(v)}</span></div>`).join("");
+  if (data.grpc) {
+    const ok = data.status === 0;
+    meta.innerHTML = `<span class="badge ${ok ? "s-2" : "s-5"}">${escapeHtml(String(data.status))} ${escapeHtml(data.reason || "")}</span>
+      ${data.grpc.details ? `<span>${escapeHtml(data.grpc.details)}</span>` : ""}
+      <span>${data.time_ms} ms</span><span>${size}</span>${data.grpc.messages != null ? `<span>${data.grpc.messages} msg</span>` : ""}`;
+    headersEl.innerHTML =
+      `<div class="hdr-group">Response metadata</div>${hdrRows(data.grpc.headers) || `<div class="muted pad">None</div>`}` +
+      `<div class="hdr-group">Trailers</div>${hdrRows(data.grpc.trailers) || `<div class="muted pad">None</div>`}`;
+    renderBody(data);
+    return;
+  }
   meta.innerHTML = `<span class="badge ${statusClass(data.status)}">${data.status} ${escapeHtml(data.reason || "")}</span>
     <span>${data.time_ms} ms</span><span>${size}</span>`;
-  headersEl.innerHTML = (data.headers || [])
-    .map(([k, v]) => `<div class="hdr-row"><span>${escapeHtml(k)}</span><span>${escapeHtml(v)}</span></div>`)
-    .join("") || `<div class="muted pad">No headers</div>`;
-  testsEl.innerHTML = renderTests(data.tests);
+  headersEl.innerHTML = hdrRows(data.headers) || `<div class="muted pad">No headers</div>`;
   renderBody(data);
 }
 
 function renderTests(tests) {
-  if (!tests || !tests.length) return `<div class="muted pad">No tests ran. Add JavaScript in the Scripts tab.</div>`;
+  if (!tests || !tests.length) return `<div class="muted pad">No tests ran. Add pm.test(...) in Scripts → Post-response.</div>`;
   const passed = tests.filter((t) => t.passed).length;
   return `<div class="pad">${passed}/${tests.length} passed</div>` + tests.map((t) =>
     `<div class="test-row ${t.passed ? "pass" : "fail"}">
-      <strong>${t.passed ? "PASS" : "FAIL"}</strong>
+      <strong>${t.skipped ? "SKIP" : t.passed ? "PASS" : "FAIL"}</strong>
       <span>${escapeHtml(t.name)}${t.error ? " — " + escapeHtml(t.error) : ""}</span>
     </div>`
   ).join("");
+}
+
+function renderConsole(logs) {
+  if (!logs || !logs.length) return `<div class="muted pad">Nothing logged. Use console.log(...) in a script.</div>`;
+  return logs
+    .map((l) => `<div class="log-row ${escapeHtml(l.level || "log")}">${escapeHtml(l.text ?? String(l))}</div>`)
+    .join("");
 }
 
 function renderBody(data) {
@@ -668,7 +787,9 @@ function buildUrl(req, vars) {
   if (req.auth_type === "apikey" && req.auth.api_in === "query" && req.auth.api_key) {
     params.append(interpolate(req.auth.api_key, vars), interpolate(req.auth.api_value || "", vars));
   }
-  const qs = params.toString();
+  let qs = params.toString();
+  // In "keep variables" code export, show {{var}} instead of %7B%7Bvar%7D%7D.
+  if (vars && vars[RAW_VARS]) qs = qs.replace(/%7B%7B/gi, "{{").replace(/%7D%7D/gi, "}}");
   if (qs) url += (url.includes("?") ? "&" : "?") + qs;
   return url;
 }
@@ -742,22 +863,118 @@ function buildBody(req, vars) {
   return interpolate(req.body || "", vars);
 }
 
-async function executeRequest(req) {
-  const collection = collectionOf(req.id);
-  let envVars = envMap();
-  let collVars = collectionVarMap(collection);
-  let vars = { ...collVars, ...envVars };
-  const pre = runUserScript(req.pre_request_script, {
-    environment: envVars,
-    collectionVariables: collVars,
-    request: { method: req.method, url: req.url },
-    response: {},
+function scriptSendRequest(payload) {
+  const settings = state.workspace.settings || {};
+  return apiSend({
+    method: payload.method || "GET",
+    url: payload.url,
+    headers: payload.headers || {},
+    body: payload.body ?? null,
+    timeout: settings.timeout || 30,
+    follow_redirects: settings.follow_redirects !== false,
+    verify: settings.verify_ssl !== false,
   });
-  applyEnvUpdates(pre.env);
-  applyCollectionVarUpdates(collection, pre.collectionVars);
-  envVars = envMap();
-  collVars = collectionVarMap(collection);
-  vars = { ...collVars, ...envVars };
+}
+
+function scopeSnapshot(collection, envId) {
+  return { env: envMap(envId), coll: collectionVarMap(collection), globals: globalsMap() };
+}
+
+function mergedVars(snap, options) {
+  return { ...snap.globals, ...snap.coll, ...snap.env, ...(options.iterationData || {}) };
+}
+
+function scriptContext(req, snap, options, eventName) {
+  return {
+    environment: snap.env,
+    collectionVariables: snap.coll,
+    globals: snap.globals,
+    iterationData: options.iterationData || {},
+    info: {
+      requestName: req.name,
+      requestId: req.id,
+      eventName,
+      iteration: options.iteration || 0,
+      iterationCount: options.iterationCount || 1,
+    },
+    sendRequest: scriptSendRequest,
+    resolveDynamic: (text) => interpolate(text, {}),
+  };
+}
+
+let warnedNoEnv = false;
+function applyScriptResult(collection, envId, snap, out) {
+  const env = envId === undefined ? activeEnv() : envById(envId);
+  state.workspace.globals = state.workspace.globals || [];
+  if (env) {
+    env.variables = env.variables || [];
+    applyScopeChanges(env.variables, snap.env, out.env);
+  } else if (applyScopeChanges(state.workspace.globals, snap.env, out.env) && !warnedNoEnv) {
+    warnedNoEnv = true;
+    toast("No environment is active — pm.environment values were saved to Globals");
+  }
+  if (collection) {
+    collection.variables = collection.variables || [];
+    applyScopeChanges(collection.variables, snap.coll, out.collectionVars);
+  }
+  applyScopeChanges(state.workspace.globals, snap.globals, out.globals);
+}
+
+function applyHeaderEdits(headers, edits) {
+  for (const edit of edits || []) {
+    const existing = Object.keys(headers).find((k) => k.toLowerCase() === String(edit.key).toLowerCase());
+    if (edit.op === "remove") {
+      if (existing) delete headers[existing];
+    } else if (existing) {
+      headers[existing] = edit.value;
+    } else {
+      headers[edit.key] = edit.value;
+    }
+  }
+}
+
+function recordHistory(req, url, result) {
+  state.workspace.history = [
+    {
+      id: uid("hist"),
+      requestId: req.id,
+      name: req.name,
+      method: req.method,
+      url,
+      status: req.protocol === "grpc" ? result.reason || result.status : result.status,
+      time_ms: result.time_ms,
+      at: new Date().toISOString(),
+    },
+    ...(state.workspace.history || []),
+  ].slice(0, 80);
+}
+
+// options: { envId (undefined = active env), iterationData, iteration, iterationCount }
+async function executeRequest(req, options = {}) {
+  if (req.protocol === "grpc") return executeGrpcRequest(req, options);
+  const envId = options.envId;
+  const collection = collectionOf(req.id);
+  let snap = scopeSnapshot(collection, envId);
+  let vars = mergedVars(snap, options);
+  const previewBody = buildBody(req, vars);
+  const pre = await runUserScript(req.pre_request_script, {
+    ...scriptContext(req, snap, options, "prerequest"),
+    request: {
+      method: req.method,
+      url: buildUrl(req, vars),
+      headers: buildHeaders(req, vars),
+      body: typeof previewBody === "string" ? previewBody : previewBody?.body ?? null,
+    },
+    response: null,
+  });
+  applyScriptResult(collection, envId, snap, pre);
+  if (pre.skipRequest) {
+    persist();
+    return { skipped: true, status: null, reason: "Skipped", tests: pre.tests, logs: pre.logs, time_ms: 0, size: 0, url: buildUrl(req, vars), nextRequest: pre.nextRequest };
+  }
+
+  snap = scopeSnapshot(collection, envId);
+  vars = mergedVars(snap, options);
   const settings = state.workspace.settings || {};
   const headers = buildHeaders(req, vars);
   let body = buildBody(req, vars);
@@ -765,6 +982,7 @@ async function executeRequest(req) {
     headers["Content-Type"] = body.contentType;
     body = body.body;
   }
+  applyHeaderEdits(headers, pre.headerEdits);
   const payload = {
     method: req.method,
     url: buildUrl(req, vars),
@@ -775,30 +993,22 @@ async function executeRequest(req) {
     verify: settings.verify_ssl !== false,
   };
   const result = await apiSend(payload);
-  const tests = runUserScript(req.test_script, {
-    environment: envVars,
-    collectionVariables: collVars,
+  const post = await runUserScript(req.test_script, {
+    ...scriptContext(req, snap, options, "test"),
     request: payload,
     response: result,
   });
-  applyEnvUpdates(tests.env);
-  applyCollectionVarUpdates(collection, tests.collectionVars);
+  applyScriptResult(collection, envId, snap, post);
   persist();
-  const combined = { ...result, tests: tests.tests, logs: tests.logs, url: payload.url };
-  state.workspace.history = [
-    {
-      id: uid("hist"),
-      requestId: req.id,
-      name: req.name,
-      method: req.method,
-      url: payload.url,
-      status: result.status,
-      time_ms: result.time_ms,
-      at: new Date().toISOString(),
-    },
-    ...(state.workspace.history || []),
-  ].slice(0, 80);
-  return combined;
+  recordHistory(req, payload.url, result);
+  return {
+    ...result,
+    tests: [...pre.tests, ...post.tests],
+    logs: [...pre.logs, ...post.logs],
+    url: payload.url,
+    request: payload,
+    nextRequest: post.nextRequest !== undefined ? post.nextRequest : pre.nextRequest,
+  };
 }
 
 async function sendActive() {
@@ -807,7 +1017,7 @@ async function sendActive() {
   readEditor();
   state.sending = true;
   const btn = document.getElementById("btn-send");
-  btn.textContent = "Sending…";
+  btn.textContent = req.protocol === "grpc" ? "Invoking…" : "Sending…";
   try {
     const result = await executeRequest(req);
     state.responses[req.id] = result;
@@ -820,7 +1030,7 @@ async function sendActive() {
     renderResponse(req.id);
   } finally {
     state.sending = false;
-    btn.textContent = "Send";
+    btn.textContent = currentRequest()?.protocol === "grpc" ? "Invoke" : "Send";
     refreshVariablesDrawerIfOpen();
   }
 }
@@ -854,96 +1064,6 @@ function flattenRequests(collection) {
   return list;
 }
 
-const RUNNER_MAX_ITERATIONS = 999999999;
-const RUNNER_MAX_CARDS = 300;
-let runnerStopRequested = false;
-
-function renderRunner() {
-  collectionOptions("runner-collection");
-}
-
-function clampRunnerIterations() {
-  const input = document.getElementById("runner-iterations");
-  let value = Math.floor(Number(input.value));
-  if (!Number.isFinite(value) || value < 1) value = 1;
-  if (value > RUNNER_MAX_ITERATIONS) value = RUNNER_MAX_ITERATIONS;
-  input.value = value;
-  return value;
-}
-
-function stopRunner() {
-  runnerStopRequested = true;
-}
-
-async function runSelectedCollection() {
-  const id = document.getElementById("runner-collection").value;
-  const collection = state.workspace.collections.find((c) => c.id === id);
-  if (!collection) return;
-  const requests = flattenRequests(collection);
-  const progress = document.getElementById("runner-progress");
-  if (!requests.length) {
-    progress.textContent = "This collection has no requests.";
-    return;
-  }
-  const iterations = clampRunnerIterations();
-  const box = document.getElementById("runner-results");
-  const runBtn = document.getElementById("btn-run-col");
-  const stopBtn = document.getElementById("btn-stop-run");
-  box.innerHTML = "";
-  let cards = [];
-  let passed = 0;
-  let failed = 0;
-  let stopped = false;
-  runnerStopRequested = false;
-  runBtn.disabled = true;
-  stopBtn.classList.remove("hidden");
-
-  outer: for (let iter = 0; iter < iterations; iter += 1) {
-    for (let i = 0; i < requests.length; i += 1) {
-      if (runnerStopRequested) {
-        stopped = true;
-        break outer;
-      }
-      const req = requests[i];
-      const iterLabel = iterations > 1 ? `Iteration ${iter + 1}/${iterations} — ` : "";
-      progress.textContent = `${iterLabel}Running ${i + 1}/${requests.length}: ${req.name}`;
-      let result;
-      try {
-        result = await executeRequest(req);
-      } catch (err) {
-        result = { error: err.message, tests: [], status: null, time_ms: 0 };
-      }
-      state.responses[req.id] = result;
-      const testFail = (result.tests || []).some((t) => !t.passed);
-      const ok = result.status && result.status < 400 && !testFail && !result.error;
-      if (ok) passed += 1;
-      else failed += 1;
-      cards.push(`<article class="run-card">
-        <div class="run-head">
-          <div>${iterations > 1 ? `<span class="muted">#${iter + 1}</span> ` : ""}<span class="method ${req.method}">${req.method}</span> <strong>${escapeHtml(req.name)}</strong></div>
-          <div class="resp-meta">
-            <span class="badge ${statusClass(result.status)}">${result.status || "ERR"}</span>
-            <span>${result.time_ms || 0} ms</span>
-            <span>${ok ? "passed" : "failed"}</span>
-          </div>
-        </div>
-        <div class="muted">${escapeHtml(result.url || req.url)}</div>
-        ${renderTests(result.tests)}
-      </article>`);
-      if (cards.length > RUNNER_MAX_CARDS) cards = cards.slice(-RUNNER_MAX_CARDS);
-      box.innerHTML = cards.join("");
-      box.scrollTop = box.scrollHeight;
-    }
-  }
-
-  runBtn.disabled = false;
-  stopBtn.classList.add("hidden");
-  refreshVariablesDrawerIfOpen();
-  const total = passed + failed;
-  const shownNote = total > cards.length ? ` (showing latest ${cards.length})` : "";
-  progress.textContent = `${stopped ? "Stopped" : "Finished"} — ${passed} passed, ${failed} failed${shownNote}`;
-}
-
 function renderDocs() {
   collectionOptions("docs-collection");
   const id = document.getElementById("docs-collection").value;
@@ -965,7 +1085,7 @@ function renderDocs() {
     if (node.type !== "request") return;
     html += `<article class="docs-endpoint">
       <div><span class="method ${node.method}">${node.method}</span> <strong>${escapeHtml(node.name)}</strong></div>
-      <code class="url">${escapeHtml(node.url)}</code>
+      <code class="url">${escapeHtml(node.url)}${node.protocol === "grpc" && node.grpc?.service ? ` · ${escapeHtml(node.grpc.service)}/${escapeHtml(node.grpc.method)}` : ""}</code>
       <p>${escapeHtml(node.description || "No description.")}</p>
       ${node.auth_type && node.auth_type !== "none" ? `<p>Auth: ${escapeHtml(node.auth_type)}</p>` : ""}
       ${node.body_type !== "none" && node.body ? `<pre>${escapeHtml(node.body)}</pre>` : ""}
@@ -1070,45 +1190,101 @@ function showMenu(x, y, kind, id) {
   const menu = document.getElementById("ctx-menu");
   const items = [];
   if (kind === "collection") {
-    items.push(["New request", "new-req"], ["New folder", "new-folder"], ["Import cURL", "import-curl"], ["Rename", "rename"], ["Export", "export"], ["Delete", "delete"]);
+    items.push(
+      ["New request", "new-req"],
+      ["New gRPC request", "new-grpc"],
+      ["New folder", "new-folder"],
+      ["Import cURL", "import-curl"],
+      "-",
+      ["Run collection", "run"],
+      ["Duplicate", "dup"],
+      ["Rename", "rename"],
+      "-",
+      ["Export (Postman v2.1)", "export-postman"],
+      ["Export (Yosman JSON)", "export"],
+      "-",
+      ["Delete", "delete"]
+    );
   } else if (kind === "folder") {
-    items.push(["New request", "new-req"], ["Import cURL", "import-curl"], ["Rename", "rename"], ["Delete", "delete"]);
+    items.push(
+      ["New request", "new-req"],
+      ["New gRPC request", "new-grpc"],
+      ["New folder", "new-folder"],
+      ["Import cURL", "import-curl"],
+      "-",
+      ["Run folder", "run"],
+      ["Duplicate", "dup"],
+      ["Rename", "rename"],
+      "-",
+      ["Delete", "delete"]
+    );
   } else {
-    items.push(["Duplicate", "dup"], ["Save as…", "save-as"], ["Copy as cURL", "copy-curl"], ["Rename", "rename"], ["Delete", "delete"]);
+    items.push(
+      ["Duplicate", "dup"],
+      ["Save as…", "save-as"],
+      ["Generate code…", "code"],
+      ["Copy as cURL", "copy-curl"],
+      ["Rename", "rename"],
+      "-",
+      ["Delete", "delete"]
+    );
   }
   menu.innerHTML = items
-    .map(([label, act]) => `<button data-ctx="${act}" data-kind="${kind}" data-id="${id}">${label}</button>`)
+    .map((item) =>
+      item === "-"
+        ? `<hr />`
+        : `<button data-ctx="${item[1]}" data-kind="${kind}" data-id="${id}" class="${item[1] === "delete" ? "danger" : ""}">${item[0]}</button>`
+    )
     .join("");
-  menu.style.left = `${Math.min(x, window.innerWidth - 200)}px`;
-  menu.style.top = `${Math.min(y, window.innerHeight - 180)}px`;
   menu.classList.remove("hidden");
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - rect.height - 8))}px`;
 }
 
-function addRequestTo(targetId, kind) {
-  const req = emptyRequest();
-  if (kind === "collection") {
-    const col = state.workspace.collections.find((c) => c.id === targetId);
-    col.children.push(req);
-  } else {
-    const loc = locate(targetId);
-    if (loc.node.type === "folder") {
-      loc.node.children = loc.node.children || [];
-      loc.node.children.push(req);
-    }
-  }
+function containerFor(kind, id) {
+  if (kind === "collection") return state.workspace.collections.find((c) => c.id === id) || null;
+  const loc = locate(id);
+  return loc && loc.node.type === "folder" ? loc.node : null;
+}
+
+function addRequestTo(targetId, kind, req = emptyRequest()) {
+  const container = containerFor(kind, targetId);
+  if (!container) return;
+  container.children = container.children || [];
+  container.children.push(req);
+  state.collapsed.delete(container.id);
   persist();
+  setView("builder");
   openRequest(req.id);
+}
+
+function cloneNodeTree(node) {
+  const copy = JSON.parse(JSON.stringify(node));
+  copy.id = uid(copy.type === "folder" ? "fld" : "req");
+  if (copy.type === "folder") reassignIds(copy.children);
+  return copy;
 }
 
 function handleContext(act, kind, id) {
   if (act === "new-req") addRequestTo(id, kind);
+  if (act === "new-grpc") addRequestTo(id, kind, emptyGrpcRequest());
   if (act === "import-curl") openCurlModal("", { id, kind });
+  if (act === "run") {
+    if (kind === "collection") openRunner(id);
+    else {
+      const loc = locate(id);
+      if (loc) openRunner(loc.collection.id, id);
+    }
+  }
   if (act === "new-folder") {
     const name = prompt("Folder name", "Folder");
     if (!name) return;
-    const folder = { id: uid("fld"), type: "folder", name, children: [] };
-    const col = state.workspace.collections.find((c) => c.id === id);
-    col.children.push(folder);
+    const container = containerFor(kind, id);
+    if (!container) return;
+    container.children = container.children || [];
+    container.children.push({ id: uid("fld"), type: "folder", name, children: [] });
+    state.collapsed.delete(container.id);
     persist();
     renderTree();
   }
@@ -1125,21 +1301,43 @@ function handleContext(act, kind, id) {
     if (currentRequest()?.id === id) loadEditor();
   }
   if (act === "dup") {
-    const loc = locate(id);
-    const copy = JSON.parse(JSON.stringify(loc.node));
-    copy.id = uid("req");
+    if (kind === "collection") {
+      const index = state.workspace.collections.findIndex((c) => c.id === id);
+      if (index < 0) return;
+      const source = state.workspace.collections[index];
+      const copy = cloneCollection(source, uniqueImportedName(`${source.name} copy`, state.workspace.collections.map((c) => c.name)));
+      state.workspace.collections.splice(index + 1, 0, copy);
+      persist();
+      renderTree();
+      toast(`Duplicated collection as "${copy.name}" (${plural(countRequests(copy.children), "request")})`);
+      return;
+    }
+    const info = locateParentInfo(id);
+    if (!info) return;
+    const copy = cloneNodeTree(info.array[info.index]);
     copy.name = `${copy.name} copy`;
-    loc.collection.children.push(copy);
+    info.array.splice(info.index + 1, 0, copy);
     persist();
-    openRequest(copy.id);
+    if (copy.type === "request") openRequest(copy.id);
+    else renderTree();
   }
   if (act === "export") {
     const col = state.workspace.collections.find((c) => c.id === id);
-    download(`${col.name}.yosman.json`, JSON.stringify(col, null, 2));
+    download(`${safeFileName(col.name)}.yosman.json`, JSON.stringify(col, null, 2));
+  }
+  if (act === "export-postman") {
+    const col = state.workspace.collections.find((c) => c.id === id);
+    const { data, skipped } = exportPostmanCollection(col);
+    download(`${safeFileName(col.name)}.postman_collection.json`, JSON.stringify(data, null, 2));
+    if (skipped.length) toast(`Exported — ${plural(skipped.length, "gRPC request")} left out (Postman v2.1 can't hold gRPC)`);
   }
   if (act === "save-as") {
     const loc = locate(id);
     if (loc && loc.node.type === "request") openSaveAsModal(loc.node);
+  }
+  if (act === "code") {
+    const loc = locate(id);
+    if (loc && loc.node.type === "request") openCodeModal(loc.node);
   }
   if (act === "copy-curl") {
     const loc = locate(id);
@@ -1152,12 +1350,13 @@ function handleContext(act, kind, id) {
     } else {
       for (const col of state.workspace.collections) removeNode(col.children, id);
     }
-    state.openIds = state.openIds.filter((item) => item !== id);
-    if (state.activeId === id) state.activeId = state.openIds[0] || null;
+    state.openIds = state.openIds.filter((item) => locate(item));
+    if (!state.activeId || !locate(state.activeId)) state.activeId = state.openIds[0] || null;
     persist();
     renderTree();
     renderTabs();
     loadEditor();
+    renderResponse();
   }
 }
 
@@ -1168,57 +1367,6 @@ function download(filename, text) {
   a.download = filename;
   a.click();
   URL.revokeObjectURL(a.href);
-}
-
-function applyImportedFile(data, filename = "") {
-  if (isPostmanCollection(data)) {
-    const imported = importPostmanCollection(data);
-    const taken = state.workspace.collections.map((col) => col.name);
-    imported.collection.name = uniqueImportedName(imported.collection.name, taken);
-    state.workspace.collections.push(imported.collection);
-    if (imported.environment) {
-      const envNames = state.workspace.environments.map((env) => env.name);
-      imported.environment.name = uniqueImportedName(imported.environment.name, envNames);
-      state.workspace.environments.push(imported.environment);
-      state.workspace.active_environment_id = imported.environment.id;
-      state.selectedEnvId = imported.environment.id;
-    }
-    const first = [];
-    walk(imported.collection.children, (node) => {
-      if (node.type === "request" && !first.length) first.push(node.id);
-    });
-    if (first[0]) openRequest(first[0]);
-    toast(`Imported Postman collection: ${imported.collection.name} (${imported.requestCount} requests)`);
-    return;
-  }
-  if (isPostmanEnvironment(data)) {
-    const env = importPostmanEnvironment(data);
-    env.name = uniqueImportedName(
-      env.name,
-      state.workspace.environments.map((item) => item.name)
-    );
-    state.workspace.environments.push(env);
-    state.workspace.active_environment_id = env.id;
-    state.selectedEnvId = env.id;
-    toast(`Imported Postman environment: ${env.name}`);
-    return;
-  }
-  if (data.collections) {
-    state.workspace = data;
-    toast("Imported Yosman workspace");
-    return;
-  }
-  if (data.children && data.name) {
-    data.id = uid("col");
-    state.workspace.collections.push(data);
-    toast(`Imported collection: ${data.name}`);
-    return;
-  }
-  throw new Error(
-    filename
-      ? `Unrecognized file: ${filename}. Export a Postman Collection v2.1 JSON.`
-      : "Unrecognized file. Export a Postman Collection v2.1 JSON."
-  );
 }
 
 function curlTargets() {
@@ -1302,7 +1450,7 @@ function importCurlCommand() {
 
 async function copyRequestAsCurl(req) {
   if (!req) return;
-  const command = requestToCurl(req, envMap());
+  const command = req.protocol === "grpc" ? grpcurlCommand(req, resolveVarsFor(req)) : requestToCurl(req, resolveVarsFor(req));
   try {
     await navigator.clipboard.writeText(command);
     toast("Copied as cURL");
@@ -1371,8 +1519,10 @@ function bind() {
     btn.addEventListener("click", () => setView(btn.dataset.view));
   });
   document.getElementById("env-select").addEventListener("change", (e) => {
-    state.workspace.active_environment_id = e.target.value;
+    state.workspace.active_environment_id = e.target.value || null;
     persist();
+    refreshVariablesDrawerIfOpen();
+    if (state.view === "envs") renderEnvs();
   });
   document.getElementById("tree-search").addEventListener("input", (e) => {
     state.search = e.target.value;
@@ -1414,19 +1564,21 @@ function bind() {
     const req = currentRequest();
     if (req) openSaveAsModal(req);
   });
-  document.getElementById("btn-copy-curl").addEventListener("click", () => copyRequestAsCurl(currentRequest()));
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
       sendActive();
     }
+    if (e.key === "Escape") {
+      closeCodeModal();
+      closeImportModal();
+      hideMenu();
+    }
   });
 
   document.getElementById("req-subtabs").addEventListener("click", (e) => {
     const tab = e.target.closest(".subtab");
-    if (!tab) return;
-    document.querySelectorAll("#req-subtabs .subtab").forEach((t) => t.classList.toggle("active", t === tab));
-    document.querySelectorAll(".req-editor .panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${tab.dataset.panel}`));
+    if (tab) selectSubtab(tab.dataset.panel);
   });
   document.getElementById("resp-subtabs").addEventListener("click", (e) => {
     const tab = e.target.closest(".subtab");
@@ -1435,6 +1587,7 @@ function bind() {
     document.getElementById("resp-body").classList.toggle("hidden", tab.dataset.rpanel !== "body");
     document.getElementById("resp-headers").classList.toggle("hidden", tab.dataset.rpanel !== "headers");
     document.getElementById("resp-tests").classList.toggle("hidden", tab.dataset.rpanel !== "tests");
+    document.getElementById("resp-console").classList.toggle("hidden", tab.dataset.rpanel !== "console");
     document.getElementById("resp-toolbar").classList.toggle("hidden", tab.dataset.rpanel !== "body");
   });
   document.getElementById("resp-toolbar").addEventListener("click", (e) => {
@@ -1457,17 +1610,16 @@ function bind() {
       const req = currentRequest();
       if (!req) return;
       const field = e.target.dataset.kv;
-      const rows = field === "env" ? currentEnv().variables : req[field];
+      const rows = kvRows(req, field);
       const row = rows[Number(e.target.dataset.i)];
       const key = e.target.dataset.f;
       row[key] = key === "enabled" ? e.target.checked : e.target.value;
-      const grew = field === "env" ? ensureKvTail(currentEnv().variables) : ensureKvTail(req[field]);
+      const grew = ensureKvTail(rows);
       persist();
       if (grew) {
         const i = e.target.dataset.i;
         const f = e.target.dataset.f;
-        if (field === "env") renderKv("env-vars", currentEnv().variables, "env");
-        else renderKv(`${field}-body`, req[field], field);
+        renderKv(kvTbody(field), rows, field);
         document.querySelector(`[data-kv="${field}"][data-i="${i}"][data-f="${f}"]`)?.focus();
       }
       return;
@@ -1497,10 +1649,11 @@ function bind() {
       return;
     }
     const req = currentRequest();
-    req[kind].splice(index, 1);
-    ensureKvTail(req[kind]);
+    const rows = kvRows(req, kind);
+    rows.splice(index, 1);
+    ensureKvTail(rows);
     persist();
-    renderKv(`${kind}-body`, req[kind], kind);
+    renderKv(kvTbody(kind), rows, kind);
   });
 
   document.getElementById("btn-pretty-json").addEventListener("click", () => {
@@ -1533,9 +1686,7 @@ function bind() {
   document.getElementById("btn-export-ws").addEventListener("click", () => {
     download("yosman-workspace.json", JSON.stringify(state.workspace, null, 2));
   });
-  document.getElementById("btn-import").addEventListener("click", () => {
-    document.getElementById("import-file").click();
-  });
+
   document.getElementById("btn-import-curl").addEventListener("click", () => openCurlModal());
   document.getElementById("btn-close-curl").addEventListener("click", closeCurlModal);
   document.getElementById("btn-cancel-curl").addEventListener("click", closeCurlModal);
@@ -1581,23 +1732,13 @@ function bind() {
     const loc = state.activeId ? locate(state.activeId) : null;
     openCurlModal(text, loc ? { id: loc.collection.id, kind: "collection" } : null);
   });
-  document.getElementById("import-file").addEventListener("change", async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    try {
-      const data = JSON.parse(await file.text());
-      applyImportedFile(data, file.name);
-      persist(true);
-      renderAll();
-    } catch (err) {
-      toast(err.message);
-    }
-    e.target.value = "";
-  });
-
-  document.getElementById("btn-run-col").addEventListener("click", runSelectedCollection);
-  document.getElementById("btn-stop-run").addEventListener("click", stopRunner);
-  document.getElementById("runner-iterations").addEventListener("change", clampRunnerIterations);
+  bindRunner();
+  bindGrpc();
+  bindVariablesDrawer();
+  bindVarPopover();
+  bindCodeModal();
+  bindImport();
+  bindScripts();
   document.getElementById("docs-collection").addEventListener("change", renderDocs);
   document.getElementById("btn-print-docs").addEventListener("click", () => window.print());
   document.getElementById("docs-output").addEventListener("click", (e) => {
@@ -1661,6 +1802,34 @@ function bind() {
     persist();
     renderEnvs();
   });
+  document.getElementById("btn-import-env").addEventListener("click", () => openImportModal("file"));
+  document.getElementById("btn-use-env").addEventListener("click", () => {
+    const env = currentEnv();
+    if (!env) return;
+    state.workspace.active_environment_id = env.id;
+    persist();
+    renderEnvs();
+    renderEnvSelect();
+    refreshVariablesDrawerIfOpen();
+    toast(`Active environment: ${env.name}`);
+  });
+  document.getElementById("btn-dup-env").addEventListener("click", () => {
+    const env = currentEnv();
+    if (!env) return;
+    const copy = JSON.parse(JSON.stringify(env));
+    copy.id = uid("env");
+    copy.name = uniqueImportedName(`${env.name} copy`, state.workspace.environments.map((e) => e.name));
+    state.workspace.environments.push(copy);
+    state.selectedEnvId = copy.id;
+    persist();
+    renderEnvs();
+    renderEnvSelect();
+  });
+  document.getElementById("btn-export-env").addEventListener("click", () => {
+    const env = currentEnv();
+    if (!env) return;
+    download(`${safeFileName(env.name)}.postman_environment.json`, JSON.stringify(exportPostmanEnvironment(env), null, 2));
+  });
   document.getElementById("btn-del-env").addEventListener("click", () => {
     if (state.workspace.environments.length < 2) {
       toast("Keep at least one environment");
@@ -1702,49 +1871,6 @@ function bind() {
     document.getElementById("drawer-backdrop").classList.remove("hidden");
   });
   document.getElementById("btn-close-variables").addEventListener("click", closeVariablesDrawer);
-  document.getElementById("var-env-body").addEventListener("input", (e) => {
-    if (!e.target.dataset.kv) return;
-    const env = activeEnv();
-    if (!env) return;
-    const row = env.variables[Number(e.target.dataset.i)];
-    const key = e.target.dataset.f;
-    row[key] = key === "enabled" ? e.target.checked : e.target.value;
-    const grew = ensureKvTail(env.variables);
-    persist();
-    if (grew) renderKv("var-env-body", env.variables, "varenv");
-  });
-  document.getElementById("var-env-body").addEventListener("click", (e) => {
-    const del = e.target.closest("[data-del-kv='varenv']");
-    if (!del) return;
-    const env = activeEnv();
-    if (!env) return;
-    env.variables.splice(Number(del.dataset.i), 1);
-    persist();
-    renderKv("var-env-body", env.variables, "varenv");
-  });
-  document.getElementById("var-col-body").addEventListener("input", (e) => {
-    if (!e.target.dataset.kv) return;
-    const req = currentRequest();
-    const collection = req ? collectionOf(req.id) : null;
-    if (!collection) return;
-    const row = collection.variables[Number(e.target.dataset.i)];
-    const key = e.target.dataset.f;
-    row[key] = key === "enabled" ? e.target.checked : e.target.value;
-    const grew = ensureKvTail(collection.variables);
-    persist();
-    if (grew) renderKv("var-col-body", collection.variables, "varcol");
-  });
-  document.getElementById("var-col-body").addEventListener("click", (e) => {
-    const del = e.target.closest("[data-del-kv='varcol']");
-    if (!del) return;
-    const req = currentRequest();
-    const collection = req ? collectionOf(req.id) : null;
-    if (!collection) return;
-    collection.variables.splice(Number(del.dataset.i), 1);
-    persist();
-    renderKv("var-col-body", collection.variables, "varcol");
-  });
-
   document.getElementById("ctx-menu").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-ctx]");
     if (!btn) return;
@@ -1795,29 +1921,64 @@ function closeHistory() {
   document.getElementById("drawer-backdrop").classList.add("hidden");
 }
 
+// ---- Variables drawer (double-click to edit) ----------------------------------
+
+function varScopeRows(scope) {
+  if (scope === "env") {
+    const env = activeEnv();
+    if (!env) return null;
+    env.variables = env.variables || [];
+    return env.variables;
+  }
+  if (scope === "col") {
+    const req = currentRequest();
+    const collection = req ? collectionOf(req.id) : null;
+    if (!collection) return null;
+    collection.variables = collection.variables || [];
+    return collection.variables;
+  }
+  state.workspace.globals = state.workspace.globals || [];
+  return state.workspace.globals;
+}
+
+let pendingNewVar = null;
+
+function varTableHtml(rows, scope) {
+  const body = (rows || [])
+    .map((row, i) => {
+      const isPending = pendingNewVar && pendingNewVar.scope === scope && pendingNewVar.index === i;
+      if (!row.key && !row.value && !isPending) return "";
+      return `<tr class="${row.enabled === false ? "off" : ""}">
+        <td class="vt-check"><input type="checkbox" data-vscope="${scope}" data-i="${i}" ${row.enabled !== false ? "checked" : ""} title="Enabled" /></td>
+        <td class="var-cell var-key" data-vscope="${scope}" data-i="${i}" data-f="key" title="Double-click to edit">${row.key ? escapeHtml(row.key) : `<span class="muted">(no name)</span>`}</td>
+        <td class="var-cell" data-vscope="${scope}" data-i="${i}" data-f="value" title="Double-click to edit">${row.value !== "" && row.value != null ? escapeHtml(row.value) : `<span class="muted">empty</span>`}</td>
+        <td class="vt-del"><button type="button" class="del-row" data-vdel="${scope}" data-i="${i}" title="Delete">×</button></td>
+      </tr>`;
+    })
+    .join("");
+  return `${body}<tr><td colspan="4"><button type="button" class="link-btn" data-vadd="${scope}">+ Add variable</button></td></tr>`;
+}
+
 function renderVariablesDrawer() {
   const env = activeEnv();
-  document.getElementById("var-env-title").textContent = env ? `Environment — ${env.name}` : "Environment";
-  if (env) {
-    env.variables = env.variables || [];
-    ensureKvTail(env.variables);
-  }
-  renderKv("var-env-body", env ? env.variables : [], "varenv");
+  document.getElementById("var-env-title").textContent = env ? `Environment — ${env.name}` : "Environment — none active";
+  document.getElementById("var-env-body").innerHTML = env
+    ? varTableHtml(env.variables, "env")
+    : `<tr><td class="muted">Pick an environment in the header to see its variables.</td></tr>`;
 
   const req = currentRequest();
   const collection = req ? collectionOf(req.id) : null;
   const colHint = document.getElementById("var-col-hint");
   if (collection) {
     document.getElementById("var-col-title").textContent = `Collection — ${collection.name}`;
-    collection.variables = collection.variables || [];
-    ensureKvTail(collection.variables);
-    renderKv("var-col-body", collection.variables, "varcol");
+    document.getElementById("var-col-body").innerHTML = varTableHtml(collection.variables || [], "col");
     colHint.classList.add("hidden");
   } else {
     document.getElementById("var-col-title").textContent = "Collection";
-    renderKv("var-col-body", [], "varcol");
+    document.getElementById("var-col-body").innerHTML = "";
     colHint.classList.remove("hidden");
   }
+  document.getElementById("var-glob-body").innerHTML = varTableHtml(state.workspace.globals || [], "glob");
 }
 
 function refreshVariablesDrawerIfOpen() {
@@ -1829,6 +1990,638 @@ function refreshVariablesDrawerIfOpen() {
 function closeVariablesDrawer() {
   document.getElementById("variables-drawer").classList.add("hidden");
   document.getElementById("drawer-backdrop").classList.add("hidden");
+}
+
+function startVarCellEdit(cell) {
+  if (cell.querySelector("input")) return;
+  const rows = varScopeRows(cell.dataset.vscope);
+  const row = rows?.[Number(cell.dataset.i)];
+  if (!row) return;
+  const field = cell.dataset.f;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.spellcheck = false;
+  input.className = "var-edit";
+  input.value = row[field] ?? "";
+  cell.innerHTML = "";
+  cell.appendChild(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = (save) => {
+    if (done) return;
+    done = true;
+    const index = Number(cell.dataset.i);
+    const wasPending = pendingNewVar && pendingNewVar.scope === cell.dataset.vscope && pendingNewVar.index === index;
+    pendingNewVar = null;
+    if (save && input.value !== (row[field] ?? "")) {
+      row[field] = input.value;
+      persist();
+    }
+    if (!row.key && !row.value) {
+      rows.splice(index, 1);
+      if (!wasPending) persist();
+    } else if (wasPending && field === "key" && save) {
+      // New variable: continue straight to its value.
+      renderVariablesDrawer();
+      const next = document.querySelector(`.var-cell[data-vscope="${cell.dataset.vscope}"][data-i="${index}"][data-f="value"]`);
+      if (next) startVarCellEdit(next);
+      return;
+    }
+    renderVariablesDrawer();
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finish(true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      finish(false);
+    } else if (e.key === "Tab" && field === "key") {
+      e.preventDefault();
+      const scope = cell.dataset.vscope;
+      const index = cell.dataset.i;
+      finish(true);
+      const next = document.querySelector(`.var-cell[data-vscope="${scope}"][data-i="${index}"][data-f="value"]`);
+      if (next && !next.querySelector("input")) startVarCellEdit(next);
+    }
+  });
+  input.addEventListener("blur", () => finish(true));
+}
+
+function bindVariablesDrawer() {
+  const drawer = document.getElementById("variables-drawer");
+  drawer.addEventListener("dblclick", (e) => {
+    const cell = e.target.closest(".var-cell");
+    if (cell) startVarCellEdit(cell);
+  });
+  drawer.addEventListener("change", (e) => {
+    if (!e.target.dataset.vscope) return;
+    const rows = varScopeRows(e.target.dataset.vscope);
+    const row = rows?.[Number(e.target.dataset.i)];
+    if (!row) return;
+    row.enabled = e.target.checked;
+    persist();
+    renderVariablesDrawer();
+  });
+  drawer.addEventListener("click", (e) => {
+    const del = e.target.closest("[data-vdel]");
+    if (del) {
+      const rows = varScopeRows(del.dataset.vdel);
+      if (!rows) return;
+      rows.splice(Number(del.dataset.i), 1);
+      persist();
+      renderVariablesDrawer();
+      return;
+    }
+    const add = e.target.closest("[data-vadd]");
+    if (add) {
+      const scope = add.dataset.vadd;
+      const rows = varScopeRows(scope);
+      if (!rows) return;
+      // Drop trailing blank rows, then add a fresh one to edit.
+      while (rows.length && !rows[rows.length - 1].key && !rows[rows.length - 1].value) rows.pop();
+      rows.push(kv("", ""));
+      pendingNewVar = { scope, index: rows.length - 1 };
+      renderVariablesDrawer();
+      const cell = document.querySelector(`.var-cell[data-vscope="${scope}"][data-i="${rows.length - 1}"][data-f="key"]`);
+      if (cell) startVarCellEdit(cell);
+    }
+  });
+}
+
+// ---- {{variable}} quick edit popover --------------------------------------------
+
+const BUILTIN_VARS = new Set(["origin", "$timestamp", "$isoTimestamp", "$guid", "$randomInt"]);
+let varPopover = null;
+
+function varNameAt(text, pos) {
+  const re = /\{\{\s*([^}]+?)\s*\}\}/g;
+  let match;
+  while ((match = re.exec(text))) {
+    if (pos >= match.index && pos <= match.index + match[0].length) return match[1];
+  }
+  return null;
+}
+
+function findVariable(name, req) {
+  const env = activeEnv();
+  const collection = req ? collectionOf(req.id) : null;
+  const scopes = [
+    ["env", env?.variables, env ? `Environment · ${env.name}` : ""],
+    ["col", collection?.variables, collection ? `Collection · ${collection.name}` : ""],
+    ["glob", state.workspace.globals, "Globals"],
+  ];
+  for (const [scope, rows, label] of scopes) {
+    const row = (rows || []).find((r) => r.key === name && r.enabled !== false);
+    if (row) return { scope, label, value: row.value ?? "" };
+  }
+  return null;
+}
+
+function openVarPopover(name, x, y) {
+  const req = currentRequest();
+  const pop = document.getElementById("var-popover");
+  const nameEl = document.getElementById("var-pop-name");
+  const scopeEl = document.getElementById("var-pop-scope");
+  const valueEl = document.getElementById("var-pop-value");
+  const target = document.getElementById("var-pop-target");
+  nameEl.textContent = `{{${name}}}`;
+  if (BUILTIN_VARS.has(name)) {
+    scopeEl.textContent = "Built-in dynamic variable";
+    valueEl.value = interpolate(`{{${name}}}`, {});
+    valueEl.disabled = true;
+    target.classList.add("hidden");
+    document.getElementById("btn-var-pop-save").classList.add("hidden");
+  } else {
+    const found = findVariable(name, req);
+    scopeEl.textContent = found ? found.label : "Unresolved — not defined yet";
+    valueEl.value = found ? found.value : "";
+    valueEl.disabled = false;
+    const options = [];
+    if (activeEnv()) options.push(["env", `Environment · ${activeEnv().name}`]);
+    if (req && collectionOf(req.id)) options.push(["col", `Collection · ${collectionOf(req.id).name}`]);
+    options.push(["glob", "Globals"]);
+    target.innerHTML = options.map(([v, l]) => `<option value="${v}">Save to ${escapeHtml(l)}</option>`).join("");
+    target.value = found ? found.scope : options[0][0];
+    target.classList.remove("hidden");
+    document.getElementById("btn-var-pop-save").classList.remove("hidden");
+  }
+  varPopover = { name };
+  pop.classList.remove("hidden");
+  const rect = pop.getBoundingClientRect();
+  pop.style.left = `${Math.max(8, Math.min(x - 20, window.innerWidth - rect.width - 8))}px`;
+  pop.style.top = `${Math.max(8, Math.min(y + 14, window.innerHeight - rect.height - 8))}px`;
+  if (!valueEl.disabled) {
+    valueEl.focus();
+    valueEl.select();
+  }
+}
+
+function closeVarPopover() {
+  document.getElementById("var-popover").classList.add("hidden");
+  varPopover = null;
+}
+
+function saveVarPopover() {
+  if (!varPopover) return;
+  const scope = document.getElementById("var-pop-target").value;
+  const value = document.getElementById("var-pop-value").value;
+  if (setVariable(scope, varPopover.name, value, currentRequest())) {
+    toast(`Saved {{${varPopover.name}}}`);
+    refreshVariablesDrawerIfOpen();
+  }
+  closeVarPopover();
+}
+
+function bindVarPopover() {
+  document.getElementById("builder-body").addEventListener("dblclick", (e) => {
+    const el = e.target;
+    if (!(el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && (el.type === "text" || el.type === "url" || !el.getAttribute("type"))))) return;
+    const name = varNameAt(el.value, el.selectionStart ?? 0);
+    if (!name) return;
+    e.preventDefault();
+    openVarPopover(name, e.clientX, e.clientY);
+  });
+  document.getElementById("btn-var-pop-save").addEventListener("click", saveVarPopover);
+  document.getElementById("btn-var-pop-cancel").addEventListener("click", closeVarPopover);
+  document.getElementById("var-pop-value").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveVarPopover();
+    }
+    if (e.key === "Escape") closeVarPopover();
+  });
+  document.addEventListener("mousedown", (e) => {
+    if (varPopover && !e.target.closest("#var-popover")) closeVarPopover();
+  });
+}
+
+// ---- Code generation dialog ---------------------------------------------------
+
+let codeRequestId = null;
+
+function lastCodeLanguage() {
+  try {
+    return localStorage.getItem("yosman.codeLang") || "curl";
+  } catch {
+    return "curl";
+  }
+}
+
+function openCodeModal(req) {
+  if (!req) return;
+  readEditor();
+  codeRequestId = req.id;
+  const sel = document.getElementById("code-lang");
+  if (req.protocol === "grpc") {
+    sel.innerHTML = `<option value="grpcurl">grpcurl</option>`;
+  } else {
+    sel.innerHTML = CODEGEN_LANGUAGES.map((l) => `<option value="${l.id}">${escapeHtml(l.label)}</option>`).join("");
+    const last = lastCodeLanguage();
+    sel.value = CODEGEN_LANGUAGES.some((l) => l.id === last) ? last : "curl";
+  }
+  renderCode();
+  document.getElementById("code-modal").classList.remove("hidden");
+}
+
+function renderCode() {
+  const loc = codeRequestId ? locate(codeRequestId) : null;
+  const out = document.getElementById("code-output");
+  if (!loc) {
+    out.textContent = "";
+    return;
+  }
+  const resolve = document.getElementById("code-resolve").checked;
+  const vars = resolve ? resolveVarsFor(loc.node) : { [RAW_VARS]: true };
+  try {
+    out.textContent = generateCode(document.getElementById("code-lang").value, loc.node, vars);
+  } catch (err) {
+    out.textContent = `Could not generate code: ${err.message}`;
+  }
+}
+
+function closeCodeModal() {
+  document.getElementById("code-modal").classList.add("hidden");
+  codeRequestId = null;
+}
+
+function bindCodeModal() {
+  document.getElementById("btn-code").addEventListener("click", () => openCodeModal(currentRequest()));
+  document.getElementById("btn-close-code").addEventListener("click", closeCodeModal);
+  document.getElementById("code-modal").addEventListener("click", (e) => {
+    if (e.target.id === "code-modal") closeCodeModal();
+  });
+  document.getElementById("code-lang").addEventListener("change", (e) => {
+    try {
+      if (e.target.value !== "grpcurl") localStorage.setItem("yosman.codeLang", e.target.value);
+    } catch {
+      /* storage unavailable */
+    }
+    renderCode();
+  });
+  document.getElementById("code-resolve").addEventListener("change", renderCode);
+  document.getElementById("btn-code-copy").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(document.getElementById("code-output").textContent);
+      toast("Copied to clipboard");
+    } catch {
+      toast("Couldn't copy — clipboard unavailable");
+    }
+  });
+}
+
+// ---- Import dialog --------------------------------------------------------------
+
+const importState = { candidates: [], errors: [] };
+
+function openImportModal(tab = "file") {
+  resetImport();
+  setImportTab(tab);
+  document.getElementById("import-modal").classList.remove("hidden");
+}
+
+function closeImportModal() {
+  document.getElementById("import-modal").classList.add("hidden");
+}
+
+function resetImport() {
+  importState.candidates = [];
+  importState.errors = [];
+  document.getElementById("import-raw").value = "";
+  document.getElementById("import-link").value = "";
+  renderImportPreview();
+}
+
+function setImportTab(tab) {
+  document.querySelectorAll("#import-tabs .subtab").forEach((t) => t.classList.toggle("active", t.dataset.importTab === tab));
+  document.querySelectorAll("[data-import-pane]").forEach((p) => p.classList.toggle("hidden", p.dataset.importPane !== tab));
+  if (tab === "raw") document.getElementById("import-raw").focus();
+  if (tab === "link") document.getElementById("import-link").focus();
+}
+
+async function addImportSources(sources) {
+  for (const source of sources) {
+    try {
+      const parsed = await parseImportText(source.text, source.name);
+      for (const candidate of analyzeImport(parsed, source.name)) {
+        if (candidate.type === "error") importState.errors.push({ name: candidate.name, error: candidate.summary });
+        else importState.candidates.push({ ...candidate, checked: true });
+      }
+    } catch (err) {
+      importState.errors.push({ name: source.name || "Pasted text", error: err.message });
+    }
+  }
+  renderImportPreview();
+}
+
+const IMPORT_TYPE_LABEL = { collection: "Collection", environment: "Environment", workspace: "Workspace", globals: "Globals", request: "Request" };
+
+function renderImportPreview() {
+  const box = document.getElementById("import-preview");
+  const items = document.getElementById("import-items");
+  const { candidates, errors } = importState;
+  box.classList.toggle("hidden", !candidates.length && !errors.length);
+  items.innerHTML =
+    candidates
+      .map(
+        (c, i) => `<label class="import-item">
+          <input type="checkbox" data-import-i="${i}" ${c.checked ? "checked" : ""} />
+          <span class="import-type t-${c.type}">${IMPORT_TYPE_LABEL[c.type] || c.type}</span>
+          <span class="import-name">${escapeHtml(c.name)}<small>${escapeHtml(c.format)} · ${escapeHtml(c.summary)}${c.source ? ` · ${escapeHtml(c.source)}` : ""}</small></span>
+        </label>`
+      )
+      .join("") +
+    errors.map((e) => `<div class="import-error"><strong>${escapeHtml(e.name)}</strong> — ${escapeHtml(e.error)}</div>`).join("");
+
+  const checked = candidates.filter((c) => c.checked);
+  const hasColVars = checked.some((c) => c.type === "collection" && (c.collection.variables || []).some((r) => r.key));
+  const hasEnv = checked.some((c) => c.type === "environment");
+  const hasWs = checked.some((c) => c.type === "workspace");
+  const hasReq = checked.some((c) => c.type === "request");
+  document.getElementById("opt-vars-env-row").classList.toggle("hidden", !hasColVars);
+  document.getElementById("opt-activate-row").classList.toggle("hidden", !hasEnv && !(hasColVars && document.getElementById("opt-vars-env").checked));
+  document.getElementById("opt-ws-row").classList.toggle("hidden", !hasWs);
+  document.getElementById("opt-target-row").classList.toggle("hidden", !hasReq);
+  if (hasReq && !document.getElementById("opt-target").options.length) {
+    const loc = state.activeId ? locate(state.activeId) : null;
+    populateTargetSelect(document.getElementById("opt-target"), loc ? `collection:${loc.collection.id}` : null);
+  }
+  const btn = document.getElementById("btn-import-confirm");
+  btn.disabled = !checked.length;
+  btn.textContent = checked.length > 1 ? `Import ${checked.length} items` : "Import";
+}
+
+async function readDroppedEntries(dataTransfer) {
+  const files = [];
+  const readEntry = (entry) =>
+    new Promise((resolve) => {
+      if (entry.isFile) {
+        entry.file((file) => {
+          files.push(file);
+          resolve();
+        }, () => resolve());
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const all = [];
+        const readBatch = () =>
+          reader.readEntries(async (batch) => {
+            if (!batch.length) {
+              await Promise.all(all.map(readEntry));
+              resolve();
+            } else {
+              all.push(...batch);
+              readBatch();
+            }
+          }, () => resolve());
+        readBatch();
+      } else resolve();
+    });
+  const entries = [...(dataTransfer.items || [])].map((item) => item.webkitGetAsEntry && item.webkitGetAsEntry()).filter(Boolean);
+  if (entries.length) await Promise.all(entries.map(readEntry));
+  else files.push(...(dataTransfer.files || []));
+  return files.filter((f) => /\.(json|ya?ml|txt|sh)$/i.test(f.name) || !/\.[a-z0-9]+$/i.test(f.name));
+}
+
+async function importFiles(files) {
+  const big = files.filter((f) => f.size > 50 * 1024 * 1024);
+  for (const f of big) importState.errors.push({ name: f.name, error: "File is larger than 50 MB" });
+  const sources = await Promise.all(files.filter((f) => f.size <= 50 * 1024 * 1024).map(async (f) => ({ name: f.name, text: await f.text() })));
+  if (!sources.length && !big.length) {
+    toast("No importable files found (.json, .yaml, .yml)");
+    return;
+  }
+  await addImportSources(sources);
+}
+
+async function importFromLink() {
+  const url = document.getElementById("import-link").value.trim();
+  if (!/^https?:\/\//i.test(url)) {
+    toast("Enter an http(s) URL");
+    return;
+  }
+  const btn = document.getElementById("btn-import-link");
+  btn.disabled = true;
+  btn.textContent = "Fetching…";
+  try {
+    const res = await apiSend({ method: "GET", url, headers: { Accept: "application/json, application/yaml, text/yaml, */*" }, body: null, timeout: 30, follow_redirects: true, verify: true });
+    if (res.error && !res.status) throw new Error(res.error);
+    if (res.status >= 400) throw new Error(`The server answered ${res.status} ${res.reason || ""}`);
+    const name = decodeURIComponent(new URL(url).pathname.split("/").pop() || url);
+    await addImportSources([{ name, text: res.body || "" }]);
+  } catch (err) {
+    importState.errors.push({ name: url, error: err.message });
+    renderImportPreview();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Fetch";
+  }
+}
+
+function confirmImport() {
+  const selected = importState.candidates.filter((c) => c.checked);
+  if (!selected.length) return;
+  if (selected.some((c) => c.type === "workspace") && document.querySelector('input[name="opt-ws"]:checked')?.value === "replace") {
+    if (!confirm("Replace the whole workspace? Your current collections and environments will be removed.")) return;
+  }
+  const result = applyImportCandidates(selected, {
+    varsAsEnv: document.getElementById("opt-vars-env").checked,
+    activateEnv: document.getElementById("opt-activate").checked,
+    workspaceMode: document.querySelector('input[name="opt-ws"]:checked')?.value || "merge",
+    requestTarget: document.getElementById("opt-target").value,
+  });
+  persist(true);
+  closeImportModal();
+  renderAll();
+  if (state.view !== "builder") setView(state.view);
+  if (result.firstRequestId) {
+    setView("builder");
+    openRequest(result.firstRequestId);
+  }
+  const parts = [];
+  if (result.replaced) parts.push("workspace replaced");
+  if (result.collections) parts.push(plural(result.collections, "collection"));
+  if (result.environments) parts.push(plural(result.environments, "environment"));
+  if (result.requests) parts.push(plural(result.requests, "request"));
+  if (selected.some((c) => c.type === "globals")) parts.push("globals");
+  toast(`Imported ${parts.join(", ") || "nothing"}`);
+}
+
+function bindImport() {
+  document.getElementById("btn-import").addEventListener("click", () => openImportModal("file"));
+  document.getElementById("btn-close-import").addEventListener("click", closeImportModal);
+  document.getElementById("btn-cancel-import").addEventListener("click", closeImportModal);
+  document.getElementById("btn-import-clear").addEventListener("click", resetImport);
+  document.getElementById("btn-import-confirm").addEventListener("click", () => {
+    try {
+      confirmImport();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  document.getElementById("import-modal").addEventListener("click", (e) => {
+    if (e.target.id === "import-modal") closeImportModal();
+  });
+  document.getElementById("import-tabs").addEventListener("click", (e) => {
+    const tab = e.target.closest("[data-import-tab]");
+    if (tab) setImportTab(tab.dataset.importTab);
+  });
+  document.getElementById("btn-import-browse").addEventListener("click", () => document.getElementById("import-file").click());
+  document.getElementById("import-file").addEventListener("change", async (e) => {
+    const files = [...e.target.files];
+    e.target.value = "";
+    if (files.length) await importFiles(files);
+  });
+  const drop = document.getElementById("import-drop");
+  drop.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    drop.classList.add("over");
+  });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    drop.classList.remove("over");
+    await importFiles(await readDroppedEntries(e.dataTransfer));
+  });
+  document.getElementById("btn-import-raw").addEventListener("click", async () => {
+    const text = document.getElementById("import-raw").value;
+    if (!text.trim()) {
+      toast("Paste something to import");
+      return;
+    }
+    await addImportSources([{ name: "Pasted text", text }]);
+  });
+  document.getElementById("btn-import-link").addEventListener("click", importFromLink);
+  document.getElementById("import-link").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") importFromLink();
+  });
+  document.getElementById("import-items").addEventListener("change", (e) => {
+    const i = e.target.dataset.importI;
+    if (i === undefined) return;
+    importState.candidates[Number(i)].checked = e.target.checked;
+    renderImportPreview();
+  });
+  document.getElementById("opt-vars-env").addEventListener("change", renderImportPreview);
+
+  // Dropping files anywhere on the window opens the import dialog.
+  const overlay = document.getElementById("drop-overlay");
+  let depth = 0;
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+  window.addEventListener("dragenter", (e) => {
+    if (!hasFiles(e)) return;
+    depth += 1;
+    if (document.getElementById("import-modal").classList.contains("hidden")) overlay.classList.remove("hidden");
+  });
+  window.addEventListener("dragleave", (e) => {
+    if (!hasFiles(e)) return;
+    depth = Math.max(0, depth - 1);
+    if (!depth) overlay.classList.add("hidden");
+  });
+  window.addEventListener("dragover", (e) => {
+    if (hasFiles(e)) e.preventDefault();
+  });
+  window.addEventListener("drop", async (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth = 0;
+    overlay.classList.add("hidden");
+    if (e.target.closest && e.target.closest("#import-drop")) return;
+    const files = await readDroppedEntries(e.dataTransfer);
+    if (document.getElementById("import-modal").classList.contains("hidden")) openImportModal("file");
+    await importFiles(files);
+  });
+}
+
+// ---- Script editor: tabs, snippets, tab key ------------------------------------------
+
+const SCRIPT_SNIPPETS = {
+  pre: [
+    ["Set an environment variable", 'pm.environment.set("variable_key", "variable_value");'],
+    ["Set a collection variable", 'pm.collectionVariables.set("variable_key", "variable_value");'],
+    ["Set a global variable", 'pm.globals.set("variable_key", "variable_value");'],
+    ["Get a variable", 'const value = pm.variables.get("variable_key");'],
+    ["Add / replace a request header", 'pm.request.headers.upsert({ key: "X-Request-Id", value: pm.variables.replaceIn("{{$guid}}") });'],
+    ["Store a timestamp", 'pm.environment.set("timestamp", Date.now());'],
+    [
+      "Send a request (fetch a token)",
+      `pm.sendRequest({
+  url: pm.variables.replaceIn("{{baseUrl}}/auth/token"),
+  method: "POST",
+  header: { "Content-Type": "application/json" },
+  body: { mode: "raw", raw: JSON.stringify({ username: "user", password: "secret" }) }
+}, (err, res) => {
+  if (err) { console.error(err); return; }
+  pm.environment.set("accessToken", res.json().accessToken);
+});`,
+    ],
+    ["Log a variable", 'console.log(pm.variables.get("variable_key"));'],
+    ["Skip this request", "pm.execution.skipRequest();"],
+  ],
+  post: [
+    ["Status code is 200", 'pm.test("Status code is 200", () => {\n  pm.response.to.have.status(200);\n});'],
+    ["Response time is below 500 ms", 'pm.test("Response time is below 500 ms", () => {\n  pm.expect(pm.response.responseTime).to.be.below(500);\n});'],
+    ["Body contains a string", 'pm.test("Body contains string", () => {\n  pm.expect(pm.response.text()).to.include("string_you_want_to_search");\n});'],
+    ["JSON value check", 'pm.test("JSON value check", () => {\n  const json = pm.response.json();\n  pm.expect(json.value).to.eql(100);\n});'],
+    ["Content-Type header is present", 'pm.test("Content-Type is present", () => {\n  pm.response.to.have.header("Content-Type");\n});'],
+    ["Successful POST (201 or 202)", 'pm.test("Successful POST request", () => {\n  pm.expect(pm.response.code).to.be.oneOf([201, 202]);\n});'],
+    ["Save a JSON value to the environment", 'const json = pm.response.json();\npm.environment.set("token", json.token);'],
+    ["Save a JSON value to the collection", 'const json = pm.response.json();\npm.collectionVariables.set("token", json.token);'],
+    ["gRPC status is OK", 'pm.test("gRPC status is OK", () => {\n  pm.expect(pm.response.code).to.equal(0);\n});'],
+    ["Log the response", "console.log(pm.response.json());"],
+    ["Runner: go to a request next", 'pm.execution.setNextRequest("Request name");'],
+  ],
+};
+
+let activeScript = "pre";
+
+function scriptTextarea() {
+  return document.getElementById(activeScript === "pre" ? "pre-script" : "test-script");
+}
+
+function renderSnippets() {
+  document.getElementById("snippet-list").innerHTML = SCRIPT_SNIPPETS[activeScript]
+    .map(([label], i) => `<button type="button" class="snippet" data-snippet="${i}">${escapeHtml(label)}</button>`)
+    .join("");
+}
+
+function selectScript(kind) {
+  activeScript = kind;
+  document.querySelectorAll(".script-tab").forEach((t) => t.classList.toggle("active", t.dataset.script === kind));
+  document.getElementById("pre-script").classList.toggle("hidden", kind !== "pre");
+  document.getElementById("test-script").classList.toggle("hidden", kind !== "post");
+  renderSnippets();
+}
+
+function insertIntoTextarea(el, text) {
+  const start = el.selectionStart ?? el.value.length;
+  const end = el.selectionEnd ?? el.value.length;
+  const before = el.value.slice(0, start);
+  const prefix = before && !before.endsWith("\n") ? "\n" : "";
+  el.setRangeText(prefix + text + "\n", start, end, "end");
+  el.focus();
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function bindScripts() {
+  document.querySelector(".script-nav").addEventListener("click", (e) => {
+    const tab = e.target.closest("[data-script]");
+    if (tab) selectScript(tab.dataset.script);
+  });
+  document.getElementById("snippet-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-snippet]");
+    if (!btn) return;
+    insertIntoTextarea(scriptTextarea(), SCRIPT_SNIPPETS[activeScript][Number(btn.dataset.snippet)][1]);
+  });
+  // Tab inserts two spaces in code editors instead of moving focus.
+  document.getElementById("builder-body").addEventListener("keydown", (e) => {
+    if (e.key !== "Tab" || e.shiftKey || !(e.target instanceof HTMLTextAreaElement) || !e.target.classList.contains("code-area")) return;
+    e.preventDefault();
+    e.target.setRangeText("  ", e.target.selectionStart, e.target.selectionEnd, "end");
+    e.target.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  selectScript("pre");
 }
 
 function renderAll() {

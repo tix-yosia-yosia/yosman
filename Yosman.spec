@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_data_files
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH)
 
@@ -26,13 +26,14 @@ hiddenimports = [
     "uvicorn.lifespan.on",
     "yosman",
     "yosman.desktop",
+    "yosman.grpc_client",
     "yosman.http_client",
     "yosman.paths",
     "yosman.server",
     "yosman.store",
 ]
 
-packages = ["webview", "certifi"]
+packages = ["webview", "certifi", "grpc", "grpc_tools", "grpc_reflection", "yaml"]
 if sys.platform == "win32":
     packages += ["pythonnet", "clr_loader"]
 
@@ -46,6 +47,9 @@ for package in packages:
     hiddenimports += pkg_hidden
 
 datas += collect_data_files("certifi")
+# google.protobuf is a namespace package; collect its modules and the bundled .proto files explicitly.
+hiddenimports += collect_submodules("google.protobuf")
+datas += collect_data_files("google.protobuf", include_py_files=False)
 
 icon_ico = ROOT / "packaging" / "yosman.ico"
 icon_icns = ROOT / "packaging" / "yosman.icns"

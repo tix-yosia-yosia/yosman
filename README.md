@@ -17,11 +17,14 @@ It opens as an application window (not a browser tab). Collections are stored in
 ## Features
 
 - **Request testing** — GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS. Inspect status, timing, headers, and JSON / XML / HTML bodies.
-- **Collections & workflows** — Group requests into collections and folders. Run suites in order with Runner.
-- **Environments** — Development, staging, production. Use `{{baseUrl}}`, `{{token}}`, and other variables in URLs, headers, and bodies.
-- **Automated tests** — JavaScript per request with `pm.test` and `pm.expect`.
+- **gRPC** — Call unary and streaming gRPC methods using server reflection or `.proto` files, with metadata, TLS, and scripts.
+- **Collections & workflows** — Group requests into collections and folders, drag to reorder, duplicate whole collections.
+- **Collection runner** — Run a collection or folder with chosen order, iterations, delay, CSV/JSON data files, live results, and exportable reports.
+- **Environments & variables** — Environment, collection, and global variables. Double-click a value (or a `{{variable}}` in a request) to edit it.
+- **Scripts** — Postman-compatible pre-request and post-response JavaScript: `pm.test`, `pm.expect`, `pm.sendRequest`, variables, and the console.
+- **Code export** — cURL, Go, Java, Python, and JavaScript snippets (and `grpcurl` for gRPC).
 - **Docs & mocks** — Auto-generated docs from collections, plus a mock server in the same process.
-- **Import** — Postman Collection v2.1, Postman Environment, and cURL commands.
+- **Import & export** — Postman (collections v1/v2.0/v2.1, environments, globals, data dumps), OpenAPI 3 / Swagger 2, Insomnia, and cURL — from files, folders, pasted text, or a link. Export collections to Postman v2.1.
 
 ## Run
 

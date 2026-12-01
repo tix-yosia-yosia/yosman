@@ -47,9 +47,8 @@
           <h2>Collections</h2>
           <div class="side-btns">
             <button type="button" class="icon-btn" id="btn-new-collection" title="New collection">+</button>
-            <button type="button" class="icon-btn" id="btn-import" title="Import Postman collection or environment">↑</button>
+            <button type="button" class="icon-btn wide" id="btn-import" title="Import collections, environments, OpenAPI, cURL…">Import</button>
             <button type="button" class="icon-btn wide" id="btn-import-curl" title="Import cURL">cURL</button>
-            <input type="file" id="import-file" accept="application/json,.json,.postman_collection.json,.postman_environment.json" hidden />
           </div>
         </div>
         <input type="search" id="tree-search" placeholder="Search requests…" />
@@ -70,22 +69,29 @@
           <div id="builder-body">
             <div class="req-bar">
               <input id="req-name" class="req-name" spellcheck="false" />
-              <select id="req-method" class="method-select"></select>
+              <select id="req-method" class="method-select" data-only="http"></select>
+              <span class="proto-badge" data-only="grpc">gRPC</span>
               <input id="req-url" class="url-input" spellcheck="false" placeholder="https://api.example.com/{{resource}}" />
+              <select id="grpc-method" class="grpc-method" data-only="grpc" title="Service / method"></select>
+              <button type="button" class="btn ghost" id="btn-grpc-load" data-only="grpc" title="Load services and methods via reflection or the proto files">Load methods</button>
               <button type="button" class="btn primary" id="btn-send">Send</button>
               <button type="button" class="btn ghost" id="btn-save" title="Saved automatically">Saved</button>
               <button type="button" class="btn ghost" id="btn-save-as" title="Save a copy under a new name">Save As</button>
-              <button type="button" class="btn ghost" id="btn-copy-curl" title="Copy this request as a cURL command">Copy cURL</button>
+              <button type="button" class="btn ghost" id="btn-code" title="Generate code: cURL, Go, Java, Python, JavaScript">&lt;/&gt; Code</button>
             </div>
             <div class="req-layout" id="req-layout">
               <div class="req-editor" id="req-editor">
                 <div class="subtabs" id="req-subtabs">
-                  <button class="subtab active" data-panel="params">Params</button>
-                  <button class="subtab" data-panel="auth">Auth</button>
-                  <button class="subtab" data-panel="headers">Headers</button>
-                  <button class="subtab" data-panel="body">Body</button>
-                  <button class="subtab" data-panel="scripts">Scripts</button>
-                  <button class="subtab" data-panel="mock">Mock</button>
+                  <button class="subtab active" data-panel="params" data-only="http">Params</button>
+                  <button class="subtab" data-panel="auth" data-only="http">Auth</button>
+                  <button class="subtab" data-panel="headers" data-only="http">Headers</button>
+                  <button class="subtab" data-panel="body" data-only="http">Body</button>
+                  <button class="subtab" data-panel="grpc-message" data-only="grpc">Message</button>
+                  <button class="subtab" data-panel="grpc-metadata" data-only="grpc">Metadata</button>
+                  <button class="subtab" data-panel="grpc-proto" data-only="grpc">Service definition</button>
+                  <button class="subtab" data-panel="grpc-settings" data-only="grpc">Settings</button>
+                  <button class="subtab" data-panel="scripts">Scripts <span class="dot hidden" id="scripts-dot"></span></button>
+                  <button class="subtab" data-panel="mock" data-only="http">Mock</button>
                   <button class="subtab" data-panel="desc">Description</button>
                 </div>
                 <div class="panels">
@@ -144,16 +150,56 @@
                     </div>
                     <textarea id="req-body" class="code-area" spellcheck="false" placeholder="{ }"></textarea>
                   </div>
+                  <div class="panel" id="panel-grpc-message">
+                    <div class="row-gap">
+                      <button type="button" class="btn ghost small" id="btn-grpc-example">Use example message</button>
+                      <button type="button" class="btn ghost small" id="btn-grpc-format">Format JSON</button>
+                      <span class="hint" id="grpc-method-info"></span>
+                    </div>
+                    <textarea id="grpc-message" class="code-area" spellcheck="false" placeholder='{ "name": "{{userName}}" }'></textarea>
+                    <p class="hint">JSON body of the request message. For client-streaming and bidirectional methods, send a JSON array — one element per message.</p>
+                  </div>
+                  <div class="panel" id="panel-grpc-metadata">
+                    <table class="kv-table">
+                      <thead><tr><th></th><th>Key</th><th>Value</th><th></th></tr></thead>
+                      <tbody id="grpc-meta-body"></tbody>
+                    </table>
+                    <p class="hint">Sent as gRPC metadata (keys are lowercased), e.g. <code>authorization: Bearer {{token}}</code>.</p>
+                  </div>
+                  <div class="panel" id="panel-grpc-proto">
+                    <div class="row-gap">
+                      <label class="check inline"><input type="radio" name="grpc-source" value="reflection" id="grpc-src-reflection" /> Server reflection</label>
+                      <label class="check inline"><input type="radio" name="grpc-source" value="proto" id="grpc-src-proto" /> Proto files</label>
+                    </div>
+                    <div id="grpc-proto-box">
+                      <div class="row-gap">
+                        <button type="button" class="btn ghost small" id="btn-grpc-add-proto">Add .proto files</button>
+                        <button type="button" class="btn ghost small" id="btn-grpc-new-proto">New empty file</button>
+                        <input type="file" id="grpc-proto-input" accept=".proto" multiple hidden />
+                      </div>
+                      <div id="grpc-proto-list" class="proto-list"></div>
+                      <p class="hint">Add every file the service needs (imports are resolved by file name). Google well-known types are built in.</p>
+                    </div>
+                    <p class="hint" id="grpc-reflection-hint">Yosman asks the server for its services through gRPC server reflection. Use proto files when the server doesn't enable reflection.</p>
+                  </div>
+                  <div class="panel" id="panel-grpc-settings">
+                    <label class="check"><input type="checkbox" id="grpc-tls" /> Use TLS (server certificate is verified against the system roots)</label>
+                    <label class="field narrow"><span>Deadline (seconds)</span><input type="number" id="grpc-timeout" min="1" max="600" /></label>
+                  </div>
                   <div class="panel" id="panel-scripts">
-                    <div class="script-grid">
-                      <label class="field grow">
-                        <span>Pre-request <em>JavaScript · pm.environment.set</em></span>
-                        <textarea id="pre-script" class="code-area" spellcheck="false" placeholder="pm.environment.set('stamp', Date.now());"></textarea>
-                      </label>
-                      <label class="field grow">
-                        <span>Tests <em>JavaScript · pm.test / pm.expect</em></span>
-                        <textarea id="test-script" class="code-area" spellcheck="false" placeholder='pm.test("Status is 200", () => pm.expect(pm.response.code).to.equal(200));'></textarea>
-                      </label>
+                    <div class="scripts-layout">
+                      <nav class="script-nav">
+                        <button type="button" class="script-tab active" data-script="pre">Pre-request <span class="dot hidden" id="pre-dot"></span></button>
+                        <button type="button" class="script-tab" data-script="post">Post-response <span class="dot hidden" id="post-dot"></span></button>
+                      </nav>
+                      <div class="script-editor">
+                        <textarea id="pre-script" class="code-area" spellcheck="false" placeholder="// Runs before the request is sent&#10;pm.environment.set('stamp', Date.now());"></textarea>
+                        <textarea id="test-script" class="code-area hidden" spellcheck="false" placeholder='// Runs after the response arrives&#10;pm.test("Status is 200", () => pm.response.to.have.status(200));'></textarea>
+                      </div>
+                      <aside class="snippets">
+                        <h4>Snippets</h4>
+                        <div id="snippet-list"></div>
+                      </aside>
                     </div>
                   </div>
                   <div class="panel" id="panel-mock">
@@ -179,7 +225,8 @@
                 <div class="subtabs" id="resp-subtabs">
                   <button class="subtab active" data-rpanel="body">Body</button>
                   <button class="subtab" data-rpanel="headers">Headers</button>
-                  <button class="subtab" data-rpanel="tests">Tests</button>
+                  <button class="subtab" data-rpanel="tests">Test Results <span id="tests-count"></span></button>
+                  <button class="subtab" data-rpanel="console">Console <span id="console-count"></span></button>
                 </div>
                 <div class="resp-toolbar" id="resp-toolbar">
                   <button type="button" class="chip active" data-body-mode="pretty">Pretty</button>
@@ -189,29 +236,63 @@
                 <div id="resp-body" class="resp-body"><div class="muted pad">No response yet.</div></div>
                 <div id="resp-headers" class="resp-body hidden"></div>
                 <div id="resp-tests" class="resp-body hidden"></div>
+                <div id="resp-console" class="resp-body hidden"></div>
               </div>
             </div>
           </div>
         </section>
 
         <section id="view-runner" class="view">
-          <div class="page-head">
-            <div>
-              <h2>Collection runner</h2>
-              <p>Run every request in order, including pre-request scripts and tests.</p>
-            </div>
-            <div class="row-gap">
-              <select id="runner-collection"></select>
-              <label class="env-label">
-                <span>Iterations</span>
-                <input type="number" id="runner-iterations" min="1" max="999999999" step="1" value="1" />
-              </label>
-              <button type="button" class="btn primary" id="btn-run-col">Run collection</button>
-              <button type="button" class="btn ghost hidden" id="btn-stop-run">Stop</button>
-            </div>
+          <div class="runner-layout">
+            <aside class="runner-config">
+              <div class="runner-config-scroll">
+                <h2>Collection runner</h2>
+                <label class="field"><span>Collection</span><select id="runner-collection"></select></label>
+                <div class="runner-order-head">
+                  <span>Run order <em id="runner-order-count"></em></span>
+                  <span class="link-row">
+                    <button type="button" class="link-btn" id="runner-select-all">All</button>
+                    <button type="button" class="link-btn" id="runner-select-none">None</button>
+                    <button type="button" class="link-btn" id="runner-reset-order">Reset</button>
+                  </span>
+                </div>
+                <ul id="runner-order" class="runner-order"></ul>
+                <label class="field"><span>Environment</span><select id="runner-env"></select></label>
+                <div class="runner-two">
+                  <label class="field"><span>Iterations</span><input type="number" id="runner-iterations" min="1" max="999999999" step="1" value="1" /></label>
+                  <label class="field"><span>Delay (ms)</span><input type="number" id="runner-delay" min="0" max="600000" step="1" value="0" /></label>
+                </div>
+                <div class="field">
+                  <span>Data file <em>CSV or JSON, one iteration per row</em></span>
+                  <div class="row-gap">
+                    <button type="button" class="btn ghost small" id="runner-data-btn">Select file</button>
+                    <span id="runner-data-name" class="muted small-text">No data file</span>
+                    <button type="button" class="icon-btn hidden" id="runner-data-clear" title="Remove data file">×</button>
+                  </div>
+                  <input type="file" id="runner-data-file" accept=".csv,.json,text/csv,application/json" hidden />
+                </div>
+                <label class="check"><input type="checkbox" id="runner-stop-on-fail" /> Stop the run on the first failure</label>
+                <label class="check"><input type="checkbox" id="runner-keep-vars" checked /> Keep variable values set by scripts</label>
+              </div>
+              <div class="runner-actions">
+                <button type="button" class="btn primary" id="btn-run-col">Run</button>
+                <button type="button" class="btn danger ghost hidden" id="btn-stop-run">Stop</button>
+              </div>
+            </aside>
+            <section class="runner-main">
+              <div id="runner-summary" class="runner-summary"></div>
+              <div class="runner-progress"><div id="runner-progress-fill"></div></div>
+              <div class="runner-toolbar">
+                <div class="runner-filters" id="runner-filters">
+                  <button type="button" class="chip active" data-run-filter="all">All</button>
+                  <button type="button" class="chip" data-run-filter="passed">Passed</button>
+                  <button type="button" class="chip" data-run-filter="failed">Failed</button>
+                </div>
+                <button type="button" class="btn ghost small" id="btn-export-run">Export results</button>
+              </div>
+              <div id="runner-results" class="runner-results"></div>
+            </section>
           </div>
-          <div id="runner-progress" class="muted"></div>
-          <div id="runner-results" class="runner-results"></div>
         </section>
 
         <section id="view-docs" class="view">
@@ -244,13 +325,19 @@
               <h2>Environments</h2>
               <p>Switch variable sets for development, staging, and production. Use <code>{{name}}</code> in URLs, headers, and bodies.</p>
             </div>
-            <button type="button" class="btn primary" id="btn-new-env">New environment</button>
+            <div class="row-gap">
+              <button type="button" class="btn ghost" id="btn-import-env">Import</button>
+              <button type="button" class="btn primary" id="btn-new-env">New environment</button>
+            </div>
           </div>
           <div class="env-layout">
             <ul id="env-list" class="env-list"></ul>
             <div class="env-editor">
               <div class="row-gap">
                 <input id="env-name" placeholder="Environment name" />
+                <button type="button" class="btn ghost" id="btn-use-env">Set active</button>
+                <button type="button" class="btn ghost" id="btn-dup-env">Duplicate</button>
+                <button type="button" class="btn ghost" id="btn-export-env">Export</button>
                 <button type="button" class="btn danger ghost" id="btn-del-env">Delete</button>
               </div>
               <table class="kv-table">
@@ -306,6 +393,85 @@
       </div>
     </div>
   </div>
+  <div id="import-modal" class="modal hidden">
+    <div class="modal-card wide">
+      <div class="drawer-head">
+        <h3>Import</h3>
+        <button type="button" class="icon-btn" id="btn-close-import">×</button>
+      </div>
+      <div class="subtabs pad-x" id="import-tabs">
+        <button type="button" class="subtab active" data-import-tab="file">File</button>
+        <button type="button" class="subtab" data-import-tab="raw">Raw text</button>
+        <button type="button" class="subtab" data-import-tab="link">Link</button>
+      </div>
+      <div class="import-body">
+        <div data-import-pane="file">
+          <div class="drop-zone" id="import-drop">
+            <strong>Drop files or folders here</strong>
+            <span class="muted">Postman collections (v1, v2.0, v2.1), environments, globals and data dumps · OpenAPI 3 / Swagger 2 (JSON or YAML) · Insomnia v4 · Yosman workspace</span>
+            <button type="button" class="btn ghost small" id="btn-import-browse">Choose files</button>
+            <input type="file" id="import-file" multiple accept=".json,.yaml,.yml,.txt,application/json" hidden />
+          </div>
+        </div>
+        <div data-import-pane="raw" class="hidden">
+          <textarea id="import-raw" class="code-area import-raw" spellcheck="false" placeholder="Paste a cURL command, a Postman / OpenAPI / Insomnia JSON or YAML document…"></textarea>
+          <div class="row-gap"><button type="button" class="btn ghost small" id="btn-import-raw">Continue</button></div>
+        </div>
+        <div data-import-pane="link" class="hidden">
+          <div class="row-gap">
+            <input type="url" id="import-link" class="grow-input" spellcheck="false" placeholder="https://example.com/openapi.json" />
+            <button type="button" class="btn ghost small" id="btn-import-link">Fetch</button>
+          </div>
+          <p class="hint">The link is downloaded through Yosman, so it works for URLs your browser can't reach directly (CORS).</p>
+        </div>
+        <div id="import-preview" class="import-preview hidden">
+          <h4>Ready to import</h4>
+          <div id="import-items"></div>
+          <div class="import-options" id="import-options">
+            <label class="check" id="opt-vars-env-row"><input type="checkbox" id="opt-vars-env" /> Also create an environment from each collection's variables</label>
+            <label class="check" id="opt-activate-row"><input type="checkbox" id="opt-activate" checked /> Make the imported environment active</label>
+            <div class="row-gap" id="opt-ws-row">
+              <span class="muted">Workspace file:</span>
+              <label class="check inline"><input type="radio" name="opt-ws" value="merge" checked /> Merge into this workspace</label>
+              <label class="check inline"><input type="radio" name="opt-ws" value="replace" /> Replace this workspace</label>
+            </div>
+            <label class="field" id="opt-target-row"><span>Add requests to</span><select id="opt-target"></select></label>
+          </div>
+        </div>
+      </div>
+      <div class="row-gap pad-x modal-actions">
+        <button type="button" class="btn ghost" id="btn-import-clear">Start over</button>
+        <button type="button" class="btn ghost" id="btn-cancel-import">Cancel</button>
+        <button type="button" class="btn primary" id="btn-import-confirm" disabled>Import</button>
+      </div>
+    </div>
+  </div>
+  <div id="code-modal" class="modal hidden">
+    <div class="modal-card wide">
+      <div class="drawer-head">
+        <h3>Generate code</h3>
+        <button type="button" class="icon-btn" id="btn-close-code">×</button>
+      </div>
+      <div class="row-gap pad-x">
+        <select id="code-lang"></select>
+        <label class="check inline"><input type="checkbox" id="code-resolve" checked /> Resolve variables</label>
+        <span class="spacer"></span>
+        <button type="button" class="btn primary small" id="btn-code-copy">Copy</button>
+      </div>
+      <pre id="code-output" class="code-output"></pre>
+    </div>
+  </div>
+  <div id="var-popover" class="var-popover hidden">
+    <div class="var-pop-head"><code id="var-pop-name"></code><span id="var-pop-scope" class="muted"></span></div>
+    <input type="text" id="var-pop-value" spellcheck="false" />
+    <div class="row-gap var-pop-actions">
+      <select id="var-pop-target"></select>
+      <span class="spacer"></span>
+      <button type="button" class="btn ghost small" id="btn-var-pop-cancel">Cancel</button>
+      <button type="button" class="btn primary small" id="btn-var-pop-save">Save</button>
+    </div>
+  </div>
+  <div id="drop-overlay" class="drop-overlay hidden"><div>Drop to import</div></div>
   <div id="history-drawer" class="drawer hidden">
     <div class="drawer-head">
       <h3>History</h3>
@@ -318,22 +484,23 @@
       <h3>Variables</h3>
       <button type="button" class="icon-btn" id="btn-close-variables">×</button>
     </div>
-    <div class="var-section">
-      <h4 id="var-env-title">Environment</h4>
-      <table class="kv-table">
-        <thead><tr><th></th><th>Key</th><th>Value</th><th></th></tr></thead>
-        <tbody id="var-env-body"></tbody>
-      </table>
+    <div class="drawer-scroll">
+      <p class="hint pad-x">Double-click a key or value to edit it. Enter saves, Esc cancels. When names clash, iteration data beats environment, environment beats collection, collection beats globals.</p>
+      <div class="var-section">
+        <h4 id="var-env-title">Environment</h4>
+        <table class="var-table"><tbody id="var-env-body"></tbody></table>
+      </div>
+      <div class="var-section">
+        <h4 id="var-col-title">Collection</h4>
+        <table class="var-table"><tbody id="var-col-body"></tbody></table>
+        <p class="hint" id="var-col-hint">Open a request to see its collection's variables.</p>
+      </div>
+      <div class="var-section">
+        <h4>Globals</h4>
+        <table class="var-table"><tbody id="var-glob-body"></tbody></table>
+      </div>
+      <p class="hint pad">Values set by <code>pm.environment.set(...)</code>, <code>pm.collectionVariables.set(...)</code> and <code>pm.globals.set(...)</code> show up here right after the request runs.</p>
     </div>
-    <div class="var-section">
-      <h4 id="var-col-title">Collection</h4>
-      <table class="kv-table">
-        <thead><tr><th></th><th>Key</th><th>Value</th><th></th></tr></thead>
-        <tbody id="var-col-body"></tbody>
-      </table>
-      <p class="hint" id="var-col-hint">Open a request to see its collection's variables.</p>
-    </div>
-    <p class="hint pad">Values set by <code>pm.environment.set(...)</code> and <code>pm.collectionVariables.set(...)</code> during a request's scripts show up here right after it runs.</p>
   </div>
   <div id="drawer-backdrop" class="backdrop hidden"></div>
   <div id="toast" class="toast hidden"></div>
@@ -343,6 +510,10 @@
   <script src="/static/js/tests.js"></script>
   <script src="/static/js/postman.js"></script>
   <script src="/static/js/curl.js"></script>
+  <script src="/static/js/codegen.js"></script>
+  <script src="/static/js/importer.js"></script>
+  <script src="/static/js/runner.js"></script>
+  <script src="/static/js/grpc.js"></script>
   <script src="/static/js/app.js"></script>
 </body>
 </html>
